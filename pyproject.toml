@@ -1,0 +1,29 @@
+[project]
+name = "moe-lora-embeddings"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "torch>=2.15",
+    "sentence-transformers",
+    "peft",
+    "bm25s",
+    "datasets",
+    "pytrec-eval-terrier",
+    "scikit-learn",
+    "psutil",
+    "pytest",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu132", marker = "sys_platform == 'linux' or sys_platform == 'win32'" }]
