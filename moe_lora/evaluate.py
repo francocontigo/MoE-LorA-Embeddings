@@ -1,4 +1,5 @@
 import psutil
+import pytrec_eval
 import torch
 
 VRAM_LIMIT_GB = 2
@@ -28,3 +29,12 @@ def peak_memory():
     if ram > RAM_LIMIT_GB:
         raise MemoryError(f"peak RAM {ram:.2f} GB > {RAM_LIMIT_GB} GB")
     return {"peak_vram_gb": vram, "peak_ram_gb": ram}
+
+
+def ndcg10(qrels, run):
+    """nDCG@10 with pytrec_eval (trec_eval gains, as BEIR and MTEB use).
+    qrels {qid: {doc_id: grade}}, run {qid: {doc_id: score}}. Returns (mean, {qid: value});
+    a qrels query missing from the run counts as 0."""
+    scores = pytrec_eval.RelevanceEvaluator(qrels, {"ndcg_cut.10"}).evaluate(run)
+    per_query = {qid: scores[qid]["ndcg_cut_10"] if qid in scores else 0.0 for qid in qrels}
+    return sum(per_query.values()) / len(per_query), per_query
