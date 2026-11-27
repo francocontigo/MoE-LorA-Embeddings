@@ -25,3 +25,14 @@ Tudo roda dentro de 2 GB de VRAM e 8 GB de RAM, verificados por código em `moe_
 uv sync
 uv run pytest
 ```
+
+## Baselines
+
+```
+uv run python run.py baselines
+```
+
+Avalia no teste de NFCorpus, SciFact e FiQA: BM25 (bm25s), denso (`bge-small-en-v1.5`), esparso
+aprendido (`opensearch-neural-sparse-encoding-doc-v3-distill`) e os híbridos denso+BM25 e
+denso+esparso (RRF e combinação convexa, peso escolhido no dev). Grava `runs/baselines.json` e
+imprime a comparação com os números publicados.

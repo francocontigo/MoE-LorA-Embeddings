@@ -1,3 +1,5 @@
+import math
+
 import pytest
 import torch
 
@@ -19,3 +21,57 @@ def test_vram_cap():
     del held
     torch.cuda.empty_cache()
     assert 1.2 <= peak_memory()["peak_vram_gb"] <= VRAM_LIMIT_GB
+
+
+def test_ndcg10_known_answer():
+    from moe_lora.evaluate import ndcg10
+
+    qrels = {"q1": {"a": 1}, "q2": {"b": 2, "c": 1}, "q3": {"z": 1}}
+    run = {"q1": {"x": 3.0, "a": 2.0}, "q2": {"b": 2.0, "c": 1.0}}  # q3 not retrieved
+    mean, per_query = ndcg10(qrels, run)
+    # q1: relevant at rank 2 -> 1/log2(3); q2: ideal order -> 1; q3: 0
+    assert per_query["q1"] == pytest.approx(1 / math.log2(3))
+    assert per_query["q2"] == pytest.approx(1.0)
+    assert per_query["q3"] == 0.0
+    assert mean == pytest.approx((1 / math.log2(3) + 1) / 3)
+
+
+def test_rrf():
+    from moe_lora.index import rrf
+
+    (f,) = rrf([{0: 9.0, 1: 5.0}], [{1: 0.8, 2: 0.1}], k=60)
+    assert f == pytest.approx({0: 1 / 61, 1: 1 / 62 + 1 / 61, 2: 1 / 62})
+
+
+def test_convex():
+    from moe_lora.index import convex
+
+    # dense normalizes to {0: 1, 1: 0.5, 2: 0}; sparse to {1: 1, 3: 0}; missing counts as 0
+    (f,) = convex([{0: 0.9, 1: 0.7, 2: 0.5}], [{1: 4.0, 3: 2.0}], alpha=0.3)
+    assert f == pytest.approx({0: 0.3, 1: 0.3 * 0.5 + 0.7, 2: 0.0, 3: 0.0})
+
+
+def test_unmatched_sparse_query_adds_nothing():
+    from moe_lora.index import bm25, convex, rrf
+
+    (hit, miss) = bm25(["red apple", "green pear", "blue plum"], ["apple", "zebra quantum"])
+    assert list(hit) == [0] and miss == {}  # no zero-score padding
+    dense_run = [{0: 0.9, 1: 0.5, 2: 0.1}]
+    (f,) = convex(dense_run, [miss], alpha=0.7)
+    assert sorted(f, key=f.get, reverse=True) == [0, 1, 2]  # dense order survives
+    (f,) = rrf(dense_run, [miss])
+    assert sorted(f, key=f.get, reverse=True) == [0, 1, 2]
+
+
+def test_check_leakage():
+    from moe_lora.data import check_leakage
+
+    queries = {"1": "a", "2": "b", "3": "c", "4": "B ", "5": " A"}
+    qrels = {"train": {"1": {}}, "dev": {"2": {}}, "test": {"3": {}}}
+    check_leakage(queries, qrels)
+    with pytest.raises(AssertionError, match="share"):
+        check_leakage(queries, {**qrels, "dev": {"3": {}}})
+    with pytest.raises(AssertionError, match="test query texts appear in dev"):
+        check_leakage(queries, {**qrels, "test": {"4": {}}})
+    with pytest.raises(AssertionError, match="dev query texts appear in train"):
+        check_leakage(queries, {**qrels, "dev": {"5": {}}})
