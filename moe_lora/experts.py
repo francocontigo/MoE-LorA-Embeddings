@@ -92,9 +92,10 @@ def judge_qrels(z):
     return {q: {doc: max(0, int(round(v))) for doc, v in r.items()} for q, r in z.items()}
 
 
-def student(seed):
+def student(seed, lora=LORA):
     """bge-small in fp32 with a fresh LoRA (B = 0, so it starts as the base model). Seeds python,
-    numpy and torch first, so the seed also fixes the LoRA init, batch order and negatives."""
+    numpy and torch first, so the seed also fixes the LoRA init, batch order and negatives.
+    lora: the LoraConfig arguments (phase 3b capacity arm: LORA_3B)."""
     from sentence_transformers import SentenceTransformer
 
     # a previous student sits in a reference cycle, so only gc frees it, and only if the caller
@@ -106,8 +107,26 @@ def student(seed):
     torch.manual_seed(seed)
     model = SentenceTransformer(DENSE_MODEL, revision=DENSE_REVISION, device=DEVICE)
     model.max_seq_length = MAX_LENGTH
-    model.add_adapter(LoraConfig(**LORA))  # PEFT freezes everything but the LoRA weights
+    model.add_adapter(LoraConfig(**lora))  # PEFT freezes everything but the LoRA weights
     return model
+
+
+def scale_lora(model, lam):
+    """WiSE-FT style interpolation of a trained LoRA: every LoRA layer's delta is multiplied by
+    lam (0: the base model, 1: the adapter as trained) through PEFT's scaling factor."""
+    from peft.tuners.lora import LoraLayer
+
+    for m in model.modules():
+        if isinstance(m, LoraLayer):
+            for a in m.scaling:
+                m.set_scale(a, lam)  # lam * lora_alpha / r, the init value when lam = 1
+
+
+def lora_modules(model):
+    """Names of the modules that carry a LoRA (to report what a target_modules list matched)."""
+    from peft.tuners.lora import LoraLayer
+
+    return [n for n, m in model.named_modules() if isinstance(m, LoraLayer)]
 
 
 def embed(model, texts):
@@ -144,16 +163,19 @@ def batch_sim(q, docs_t, idx, neg=None):
     return torch.cat([sim, (q @ docs_t[neg].T).masked_fill((idx[:, :, None] == neg).any(1), float("-inf"))], 1)
 
 
-def train(model, sets, lr, tau, n_neg, epochs):
+def train(model, sets, lr, tau, n_neg, epochs, dropout=True, regress=False):
     """AdamW on the LoRA weights; yields (epoch, mean loss) after each epoch. Batches hold one
-    dataset each and the batch order of every epoch is shuffled. Seed through student()."""
+    dataset each and the batch order of every epoch is shuffled. Seed through student().
+    dropout=False keeps the frozen backbone in eval mode (no dropout) while the LoRA trains.
+    regress=True: loss = mean(1 - cosine) to the per-question targets s["free"] (fit_free)
+    instead of the distillation; tau and n_neg are then unused."""
     opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=lr, weight_decay=0.0)
     warm = max(1, math.ceil(WARMUP * sum(math.ceil(len(s["texts"]) / BATCH) for s in sets.values())))
     step = 0
     for epoch in range(1, epochs + 1):
         batches = [(name, b) for name, s in sets.items() for b in torch.randperm(len(s["texts"])).split(BATCH)]
         random.shuffle(batches)
-        model.train()  # encode() in the dev evaluation leaves the model in eval mode
+        model.train(dropout)  # encode() in the dev evaluation leaves the model in eval mode
         total = 0.0
         for name, b in batches:
             step += 1
@@ -161,13 +183,16 @@ def train(model, sets, lr, tau, n_neg, epochs):
                 g["lr"] = lr * min(1.0, step / warm)
             s = sets[name]
             q = embed(model, [s["texts"][i] for i in b.tolist()])
-            # ponytail: uniform random negatives, shared by the batch. A draw that is one of the
-            # query's own candidates is masked out; a relevant document outside the top-50 can
-            # still be drawn (about n_neg / corpus size per relevant document), mine harder
-            # negatives if that starts to hurt.
-            neg = s["pool"][torch.randint(len(s["pool"]), (n_neg,), device=DEVICE)] if n_neg else None
-            sim = batch_sim(q, s["docs_t"], s["idx"][b.to(DEVICE)], neg)
-            loss = distill_loss(sim, s["z"][b.to(DEVICE)], T, tau, s["mask"][b.to(DEVICE)])
+            if regress:
+                loss = (1 - (q * s["free"][b.to(DEVICE)]).sum(-1)).mean()  # both unit length: dot = cosine
+            else:
+                # ponytail: uniform random negatives, shared by the batch. A draw that is one of the
+                # query's own candidates is masked out; a relevant document outside the top-50 can
+                # still be drawn (about n_neg / corpus size per relevant document), mine harder
+                # negatives if that starts to hurt.
+                neg = s["pool"][torch.randint(len(s["pool"]), (n_neg,), device=DEVICE)] if n_neg else None
+                sim = batch_sim(q, s["docs_t"], s["idx"][b.to(DEVICE)], neg)
+                loss = distill_loss(sim, s["z"][b.to(DEVICE)], T, tau, s["mask"][b.to(DEVICE)])
             opt.zero_grad()
             loss.backward()
             opt.step()
@@ -201,3 +226,39 @@ def dev_eval(model, sets, hybrid=True):
     out["macro_dense"] = sum(out["dense"].values()) / len(sets)
     out["macro_judge"] = {j: sum(v.values()) / len(sets) for j, v in out["judge"].items()}
     return out
+
+
+def fit_free(q0, s, lr=3e-3, steps=60, tau=0.05, n_neg=256, seed=0, chunk=512):
+    """Per-question targets (stage 1 of the two-stage arm, EmbedDistill style): one free query
+    vector per training question of s, started from its base embedding (q0, numpy, rows in the
+    order of s["texts"]) and fitted with Adam to the phase 3 loss over its candidates (teacher z,
+    T, padding masked), with n_neg random negatives from s["pool"] per step (masked if one of the
+    question's own candidates). Returns (unit vectors, numpy) and the size-weighted mean loss at
+    the first and at the last step."""
+    g = torch.Generator(device=DEVICE).manual_seed(seed)
+    out, start, end = [], 0.0, 0.0
+    for c in range(0, len(q0), chunk):  # ponytail: chunks of questions share one Adam and one draw of negatives
+        Q = torch.tensor(q0[c:c + chunk], device=DEVICE, requires_grad=True)
+        idx, z, mask = s["idx"][c:c + chunk], s["z"][c:c + chunk], s["mask"][c:c + chunk]
+        opt = torch.optim.Adam([Q], lr=lr)
+        for step in range(steps):
+            neg = s["pool"][torch.randint(len(s["pool"]), (n_neg,), generator=g, device=DEVICE)]
+            loss = distill_loss(batch_sim(F.normalize(Q, dim=-1), s["docs_t"], idx, neg), z, T, tau, mask)
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+            if step == 0:
+                start += loss.item() * len(Q)
+        end += loss.item() * len(Q)
+        out.append(F.normalize(Q, dim=-1).detach().cpu().numpy())
+    return np.concatenate(out), {"start": start / len(q0), "end": end / len(q0)}
+
+
+def memory(e, q, keys, res, k, lam, temp=0.05):
+    """Non-parametric memory (kNN-LM / kNN-MT style) of past questions: each query's neighbours
+    are its top-k keys by cosine of the base embeddings (q against keys), weighted by
+    softmax(sim / temp), and the query embedding e of the system moves by lam times the weighted
+    mean of their residuals res, then is re-normalized. Torch tensors, rows are questions."""
+    top, i = (q @ keys.T).topk(k, dim=1)
+    w = torch.softmax(top / temp, -1)
+    return F.normalize(e + lam * torch.einsum("nk,nkd->nd", w, res[i]), dim=-1)

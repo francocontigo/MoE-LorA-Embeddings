@@ -238,3 +238,49 @@ def test_paired_randomization():
     assert p == pytest.approx(1 / 10_001)
     assert paired_randomization([x + 0.5 for x in a], a) == p  # fixed seed
     assert paired_randomization([0.5, -0.5] * 15, [0.0] * 30) == 1.0  # gains cancel
+
+
+def test_dev_halves():
+    from moe_lora.data import dev_halves
+
+    qids = [str(i) for i in range(101)]
+    h = dev_halves("scifact", qids)
+    assert h == dev_halves("scifact", qids[::-1])  # order-independent
+    assert not set(h["select"]) & set(h["report"]) and sorted(h["select"] + h["report"]) == sorted(qids)
+    assert abs(len(h["select"]) - len(h["report"])) <= 1
+    assert h != dev_halves("fiqa", qids)  # keyed by dataset too
+
+
+def test_memory_shift():
+    from moe_lora.experts import memory
+
+    e = torch.nn.functional.normalize(torch.randn(3, 4), dim=-1)
+    keys, res = torch.nn.functional.normalize(torch.randn(5, 4), dim=-1), torch.randn(5, 4)
+    assert torch.allclose(memory(e, e, keys, res, k=3, lam=0.0), e, atol=1e-6)  # lambda 0: identity
+    # one neighbour (k=1, weight 1): e + lambda * r of the nearest key, re-normalized
+    nearest = (e @ keys.T).argmax(1)
+    want = torch.nn.functional.normalize(e + 0.5 * res[nearest], dim=-1)
+    assert torch.allclose(memory(e, e, keys, res, k=1, lam=0.5), want, atol=1e-6)
+    # neighbours come from the base embeddings q, not from the system's e
+    q = keys[[4, 4, 4]]
+    assert torch.allclose(memory(e, q, keys, res, k=1, lam=0.5), torch.nn.functional.normalize(e + 0.5 * res[4], dim=-1), atol=1e-6)
+
+
+def test_scale_lora():
+    from peft import LoraConfig, get_peft_model
+
+    from moe_lora.experts import scale_lora
+
+    torch.manual_seed(0)
+    base = torch.nn.Sequential()
+    base.add_module("query", torch.nn.Linear(4, 4))
+    x = torch.randn(2, 4)
+    ref = base(x).detach()
+    model = get_peft_model(base, LoraConfig(r=2, lora_alpha=4, target_modules=["query"]))
+    torch.nn.init.normal_(model.base_model.model.query.lora_B["default"].weight)  # a trained, non-zero delta
+    trained = model(x).detach()
+    for lam, want in [(0.0, ref), (1.0, trained), (2.0, ref + 2 * (trained - ref))]:
+        scale_lora(model, lam)
+        assert torch.allclose(model(x), want, atol=1e-6)
+    scale_lora(model, 1.0)
+    assert torch.equal(model(x), trained)  # back to the init scale exactly
