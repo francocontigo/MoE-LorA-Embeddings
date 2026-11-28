@@ -33,6 +33,8 @@ TEACHERS = {
         "datasets": ["nfcorpus", "scifact"]},
 }
 DTYPES = {"fp32": torch.float32, "fp16": torch.float16}
+# The teacher picked on dev (runs/teacher_dev.json): mean of per-query z-scores of these two.
+ENSEMBLE = ["Alibaba-NLP/gte-reranker-modernbert-base", "ibm-granite/granite-embedding-reranker-english-r2"]
 
 
 def candidates(d, name, qids, k=CANDIDATES):
@@ -58,9 +60,10 @@ def candidates(d, name, qids, k=CANDIDATES):
 def score_pairs(model, pairs, tag):
     """Cross-encoder logits for (query, document) pairs, cached in a sqlite file under cache/
     named by model, revision, max length and precision, keyed by the pair texts. Only pairs not
-    in the cache touch the GPU. Returns (scores array, {"scored": n, "seconds": t}), where n and
-    t are all pairs ever scored under this tag and the time that took (model loading excluded),
-    kept in the cache file so the throughput survives an interrupted run."""
+    in the cache touch the GPU. Returns (scores array, {"scored": n, "seconds": t, "new": m}),
+    where n and t are all pairs ever scored under this tag and the time that took (model loading
+    excluded), kept in the cache file so the throughput survives an interrupted run, and m is the
+    pairs scored in this call (0: everything came from the cache)."""
     cfg = TEACHERS[model]
     os.makedirs(CACHE, exist_ok=True)
     path = os.path.join(CACHE, f"teacher__{model.replace('/', '__')}__{cfg['revision'][:12]}__{cfg['max_length']}__{cfg['precision']}.sqlite")
@@ -88,12 +91,13 @@ def score_pairs(model, pairs, tag):
             db.execute("INSERT INTO t VALUES (?, ?, ?)", (tag, len(idx), time.time() - t0))
             db.commit()
             known.update((keys[i], float(x)) for i, x in zip(idx, v))
+            print(f"{tag} {model}: {s + len(idx)}/{len(todo)} pairs", flush=True)
         del ce
         gc.collect()
         torch.cuda.empty_cache()
     n, seconds = db.execute("SELECT COALESCE(SUM(n), 0), COALESCE(SUM(seconds), 0.0) FROM t WHERE tag = ?", (tag,)).fetchone()
     db.close()
-    return np.array([known[k] for k in keys]), {"scored": n, "seconds": seconds}
+    return np.array([known[k] for k in keys]), {"scored": n, "seconds": seconds, "new": len(todo)}
 
 
 def fp16_agreement(model, pairs):
