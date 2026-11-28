@@ -758,6 +758,355 @@ def lora_3b(teachers):
     print(f"peak VRAM {out['peak_vram_gb']:.2f} GB, peak RAM {out['peak_ram_gb']:.2f} GB, {out['seconds']['total'] / 60:.0f} min")
 
 
+# Phase 4: memory experts (selection on the select half of dev, every reported number on report)
+MOE_K = [1, 4, 8, 16]  # K = 1 is one pooled memory with the fallback threshold: the pick may say groups do not help
+MOE_THRESHOLDS = [None, 5, 10]  # fallback below this percentile of the train questions' cosine to their own centroid
+MOE_WISE = [0.5, 1.0]
+MOE_CLUSTER_LAMS = [0.0, 0.25, 0.5]  # lambda per cluster; 0 = base fallback for that cluster (first wins ties)
+LOG_FRACTIONS = [0.1, 0.25, 0.5, 1.0]
+LOG_SEEDS = [0, 1, 2]
+KMEANS_SEED, KMEANS_N_INIT, RANDOM_CLUSTERS_SEED = 0, 10, 0
+MOE_GATE = ("memory_clusters (picked on select) beats memory_pooled (picked on select) on the report-half macro AND the "
+            "paired sign-flip test (paired_randomization, 10,000 permutations, two-sided) over the per-query report-half "
+            "nDCG@10 of the three datasets concatenated, each query weighted by 1 / (3 x its dataset's report size) so that "
+            "the test statistic is the macro difference, gives p < 0.05. If it fails, the reported finding is that a "
+            "single pooled memory suffices. The gate counts only if the picked K > 1: K = 1 with a threshold is the pooled memory "
+            "plus a base fallback, reported as memory_pooled_fallback (a pass there would mean the fallback helps, not the groups).")
+
+
+def stratified_subset(groups, frac, seed):
+    """Sorted row indices of a random frac of the rows of each group (groups: one label per row),
+    round(frac * group size) rows per group, at least 1; np.random.default_rng(seed)."""
+    import numpy as np
+
+    rng = np.random.default_rng(seed)
+    return np.sort(np.concatenate([rng.choice(rows, max(1, round(frac * len(rows))), replace=False)
+                                   for rows in (np.flatnonzero(groups == g) for g in np.unique(groups))]))
+
+
+def memory_moe(teachers):
+    """Phase 4, memory experts: the non-parametric memory of past questions (3b) per group of
+    questions. Arms: base; memory_pooled (one memory over the train questions of the three
+    datasets); memory_clusters (k-means of the base embeddings, hard routing to the nearest
+    centroid, base fallback below a cosine threshold); controls at its pick (random clusters,
+    oracle dataset routing, lambda per cluster, the original MoE of LoRA experts with and without
+    WiSE scaling and memory, memory on the phase 3 adapters); the memory's log-size curve. Training
+    data exactly as phase 3; dense-only; choices on the select half of dev, reported numbers on the
+    report half. Pre-registered gate MOE_GATE."""
+    cap_vram()
+    import gc
+    from statistics import mean, stdev
+
+    import numpy as np
+    import torch
+    from sentence_transformers import SentenceTransformer
+    from sklearn.cluster import KMeans
+
+    from moe_lora.data import DATASETS, check_leakage, dev_halves, load
+    from moe_lora.evaluate import DEVICE, paired_randomization
+    from moe_lora.experts import LORA, fit_free, memory, prepare, route, routed_memory, scale_lora, student, train
+    from moe_lora.index import DENSE_BATCH, DENSE_MODEL, DENSE_QUERY_PROMPT, DENSE_REVISION, MAX_LENGTH, search, to_run
+    from moe_lora.teacher import ENSEMBLE
+
+    k1, adapters, hashes = _k1_adapters(teachers, "memory-moe")
+    pick3 = {k: k1["pick"][k] for k in ["lr", "tau", "n_neg", "epochs"]}
+    members = K1_TEACHERS[teachers] or ENSEMBLE
+    start = t0 = time.time()
+    # git state at the start: the run takes a while and the repo moves on meanwhile
+    out = {"git_commit": _git("rev-parse", "HEAD"), "git_dirty": bool(_git("status", "--porcelain", "-uall", "--", ".", ":!runs")),
+           "gate_rule": MOE_GATE, "teachers": members, "k1_pick": pick3, "k1_adapter_sha256": hashes, "lora": LORA, "seeds": K1_SEEDS,
+           "grid_space": {"memory": MEMORY, "K": MOE_K, "threshold_percentiles": MOE_THRESHOLDS, "moe_wise": MOE_WISE,
+                          "cluster_lambdas": MOE_CLUSTER_LAMS, "log_fractions": LOG_FRACTIONS, "log_seeds": LOG_SEEDS},
+           "settings": {"halves": "data.dev_halves, as phase 3b", "selection": "best macro over datasets of dense nDCG@10 on "
+                        "the select half (seed mean where seeded); first wins ties", "report": "report half only; std = sample "
+                        "std over seeds (n-1); p = paired sign-flip test, 10000 permutations, seed 0, per-query seed-mean dense "
+                        "nDCG@10, per dataset and over the three datasets concatenated with weights 1 / (3 x report size) (macro)",
+                        "log": "train questions of all datasets pooled; keys = base embeddings, residual = free (experts.fit_free "
+                        "as 3b) - train embedding under the system; softmax(sim / 0.05) over the top k",
+                        "clusters": f"sklearn KMeans(K, random_state={KMEANS_SEED}, n_init={KMEANS_N_INIT}) on the base train "
+                        "embeddings (unit length); members = KMeans labels; centroids_sha256 = sha256 of the float32 centroids",
+                        "routing": "nearest centroid by cosine on the base embedding; fallback (no shift / base model) when that "
+                        "cosine is below the threshold = the given percentile of the train questions' cosine to their own "
+                        "centroid; train questions of a system are routed the same way",
+                        "random_clusters": f"members np.random.default_rng({RANDOM_CLUSTERS_SEED}).integers(K), centroids = mean of "
+                        "members, threshold percentile recomputed on them",
+                        "moe_lora": "one phase 3 LoRA per k-means cluster (picked K), trained on its members only with the phase "
+                        "3 pick; seeds as K1_SEEDS (student(seed) for every expert)",
+                        "log_size": "stratified_subset per dataset, seeds LOG_SEEDS, memory_pooled pick"},
+           "alpha_candidates": {}, "queries_train": {}, "missing_pairs": {}, "halves": {}, "seconds": {}, "clusters": {},
+           "grids": {}, "picks": {}, "select": {}, "losses": {}, "fallback_share_report": {}, "adapter_sha256": {}}
+    path = f"runs/memory_moe_{teachers}.json"
+    _save(out, path)  # the gate on disk before any result
+    sets, halves = {}, {}
+    for name in DATASETS:
+        d = load(name)
+        check_leakage(d["queries"], d["qrels"])
+        sets[name] = prepare(d, name, list(d["qrels"]["train"]), members, f"{name}-train")  # exactly as phase 3
+        halves[name] = dev_halves(name, sets[name]["dev_qids"])
+        out["alpha_candidates"][name], out["queries_train"][name] = sets[name]["alpha"], len(sets[name]["texts"])
+        out["missing_pairs"][name], out["halves"][name] = sets[name]["missing_pairs"], {h: len(q) for h, q in halves[name].items()}
+        print(name, "ready", flush=True)
+    del d
+    peak_memory()  # fail before the GPU time if building the candidates went past the RAM limit
+    out["seconds"]["prepare"] = time.time() - t0
+
+    enc = lambda model, texts: model.encode(texts, prompt=DENSE_QUERY_PROMPT, batch_size=DENSE_BATCH, normalize_embeddings=True,
+                                            convert_to_numpy=True)
+
+    def per_query(D):  # D {name: dev query embeddings} -> {name: {qid: dense nDCG@10}}
+        return {n: ndcg10(s["dev_qrels"], to_run(s["dev_qids"], s["doc_ids"], search(D[n], s["docs"])))[1] for n, s in sets.items()}
+
+    def half(p, which):  # 100 x nDCG@10 per dataset and macro on one half
+        by = {n: 100 * mean(p[n][q] for q in halves[n][which]) for n in DATASETS}
+        return {**by, "macro": mean(by.values())}
+
+    def seed_mean(ps, which):  # half() averaged over seeds
+        rows = [half(p, which) for p in ps]
+        return {k: mean(r[k] for r in rows) for k in rows[0]}
+
+    # per arm: per seed, per-query dense nDCG@10 on all of dev; emb: per seed {name: (dev, train)} embeddings
+    pq, emb = {}, {}
+    out["per_query_dense"] = pq  # every partial save carries the per-query values: the gate can be recomputed
+    t0 = time.time()
+    model = student(0)  # untrained adapter (B = 0): the base model, same code path
+    emb["base"] = [{n: (enc(model, s["dev_texts"]), enc(model, s["texts"])) for n, s in sets.items()}]
+    base = emb["base"][0]
+    pq["base"] = [per_query({n: e[0] for n, e in base.items()})]
+    free, out["losses"]["free_fit"] = {}, {}
+    for n, s in sets.items():  # the memory's targets, as 3b
+        free[n], out["losses"]["free_fit"][n] = fit_free(base[n][1], s)
+    out["select"]["base"] = seed_mean(pq["base"], "select")
+    out["seconds"]["base_and_free"] = time.time() - t0
+    print("base select", out["select"]["base"], "| free fit loss", out["losses"]["free_fit"], flush=True)
+
+    keys_np = np.concatenate([base[n][1] for n in DATASETS])
+    keys = torch.from_numpy(keys_np)
+    src = np.concatenate([[i] * len(sets[n]["texts"]) for i, n in enumerate(DATASETS)])  # dataset of each log row
+    offset = dict(zip(DATASETS, np.cumsum([0] + [len(sets[n]["texts"]) for n in DATASETS])))
+    targets = np.concatenate([free[n] for n in DATASETS])
+    report_pos = {n: [sets[n]["dev_qids"].index(q) for q in halves[n]["report"]] for n in DATASETS}
+
+    def with_memory(E, k, lam, clusters=None, rows=None, oracle=False):
+        """E {name: (dev, train)} of a system -> {name: dev embeddings} with the memory added. clusters:
+        (labels, centroids, threshold) for routed lookup; rows: log subset; oracle: each dataset's own rows."""
+        res = torch.from_numpy(targets - np.concatenate([E[n][1] for n in DATASETS]))
+        D = {}
+        for i, n in enumerate(DATASETS):
+            e, q = torch.from_numpy(E[n][0]), torch.from_numpy(base[n][0])
+            if clusters is not None:
+                D[n] = routed_memory(e, q, keys, res, k, lam, *clusters)
+            elif oracle:
+                D[n] = memory(e, q, keys, res, k, lam, mask=torch.from_numpy(src == i)[None])
+            elif rows is not None:
+                D[n] = memory(e, q, keys[rows], res[rows], k, lam)
+            else:
+                D[n] = memory(e, q, keys, res, k, lam)
+        return {n: v.numpy() for n, v in D.items()}
+
+    def describe(labels, centroids):  # sizes, dataset composition, purity, centroid hash, thresholds
+        lab = labels.numpy()
+        comp = [{n: int(((lab == c) & (src == i)).sum()) for i, n in enumerate(DATASETS)} for c in range(len(centroids))]
+        own = (keys * torch.nn.functional.normalize(centroids, dim=-1)[labels]).sum(1).numpy()
+        return {"sizes": [sum(c.values()) for c in comp], "composition": comp,
+                "purity": [max(c.values()) / max(1, sum(c.values())) for c in comp],
+                "centroids_sha256": hashlib.sha256(centroids.numpy().astype(np.float32).tobytes()).hexdigest(),
+                "thresholds": {p: float(np.percentile(own, p)) for p in MOE_THRESHOLDS if p is not None}}
+
+    def fallback_share(centroids, threshold):  # share of report questions sent to the fallback
+        by = {n: route(torch.from_numpy(base[n][0][report_pos[n]]), centroids, threshold)[1].float().mean().item() for n in DATASETS}
+        n_all = sum(len(report_pos[n]) for n in DATASETS)
+        return {**by, "pooled": sum(by[n] * len(report_pos[n]) for n in DATASETS) / n_all}
+
+    def pick_grid(arm, grid):  # grid {config tuple: per-query} -> pick on select
+        out["grids"][arm] = [{"config": list(cfg), "select": half(p, "select")} for cfg, p in grid.items()]
+        cfg = max(grid, key=lambda c: half(grid[c], "select")["macro"])
+        pq[arm], out["select"][arm] = [grid[cfg]], half(grid[cfg], "select")
+        return cfg
+
+    # memory_pooled: the 3b memory on base
+    t0 = time.time()
+    grid = {(g["k"], g["lam"]): per_query(with_memory(base, **g)) for g in MEMORY}
+    k_pool, lam_pool = pick_grid("memory_pooled", grid)
+    out["picks"]["memory_pooled"] = {"k": k_pool, "lam": lam_pool}
+    print("memory_pooled", out["grids"]["memory_pooled"], flush=True)
+
+    # memory_clusters: k-means, hard routing, fallback
+    fits = {}
+    for K in MOE_K:
+        km = KMeans(K, random_state=KMEANS_SEED, n_init=KMEANS_N_INIT).fit(keys_np)
+        c = torch.from_numpy(km.cluster_centers_.astype(np.float32))
+        fits[K] = (route(keys, c)[0], c)  # members = nearest centroid by cosine, the same rule that routes questions
+        out["clusters"][f"kmeans_K{K}"] = info = {"seed": KMEANS_SEED, "n_init": KMEANS_N_INIT, **describe(*fits[K])}
+        print("kmeans K", K, "sizes", info["sizes"], "purity", [round(p, 2) for p in info["purity"]], flush=True)
+        if not all(info["sizes"]):  # an empty cluster would give NaN memories and an expert with no data
+            raise RuntimeError(f"K={K}: empty cluster {info['sizes']}")
+    thr = lambda K, p, info_key="kmeans": None if p is None else out["clusters"][f"{info_key}_K{K}"]["thresholds"][p]
+    grid = {(K, g["k"], g["lam"], p): per_query(with_memory(base, g["k"], g["lam"], clusters=(*fits[K], thr(K, p))))
+            for K in MOE_K for g in MEMORY for p in MOE_THRESHOLDS}
+    K, k_cl, lam_cl, p_cl = pick_grid("memory_clusters", grid)
+    labels, centroids, threshold = *fits[K], thr(K, p_cl)
+    picked = (labels, centroids, threshold)
+    out["picks"]["memory_clusters"] = {"K": K, "k": k_cl, "lam": lam_cl, "threshold_percentile": p_cl, "threshold": threshold}
+    out["fallback_share_report"]["memory_clusters"] = fallback_share(centroids, threshold)
+    pq["memory_pooled_fallback"] = [grid[(1, k_cl, lam_cl, p_cl)]]  # K = 1 at the picked k, lambda and threshold
+    out["select"]["memory_pooled_fallback"] = half(grid[(1, k_cl, lam_cl, p_cl)], "select")
+    out["fallback_share_report"]["memory_pooled_fallback"] = fallback_share(fits[1][1], thr(1, p_cl))
+    out["seconds"]["memory_pooled_clusters"] = time.time() - t0
+    print("memory_clusters pick", out["picks"]["memory_clusters"], out["select"]["memory_clusters"], flush=True)
+    _save(out, path)
+
+    # controls at the memory_clusters pick
+    t0 = time.time()
+    rl = torch.from_numpy(np.random.default_rng(RANDOM_CLUSTERS_SEED).integers(K, size=len(keys_np)))
+    rc = torch.stack([keys[rl == c].mean(0) for c in range(K)])
+    out["clusters"][f"random_K{K}"] = {"seed": RANDOM_CLUSTERS_SEED, **describe(rl, rc)}
+    r_thr = thr(K, p_cl, "random")
+    pq["memory_random_clusters"] = [per_query(with_memory(base, k_cl, lam_cl, clusters=(rl, rc, r_thr)))]
+    out["fallback_share_report"]["memory_random_clusters"] = fallback_share(rc, r_thr)
+    pq["memory_oracle_dataset"] = [per_query(with_memory(base, k_cl, lam_cl, oracle=True))]
+    # lambda per cluster: hard routing makes clusters independent and the macro a weighted sum over
+    # select questions, so the per-cluster argmax is the joint argmax
+    by_lam = {lam: per_query(with_memory(base, k_cl, lam, clusters=picked)) for lam in MOE_CLUSTER_LAMS}
+    c_dev = {n: route(torch.from_numpy(base[n][0]), centroids)[0].numpy() for n in DATASETS}
+    weight = {n: 1 / (len(DATASETS) * len(halves[n]["select"])) for n in DATASETS}
+    gain = {lam: np.zeros(K) for lam in MOE_CLUSTER_LAMS}
+    for n in DATASETS:
+        pos = {q: i for i, q in enumerate(sets[n]["dev_qids"])}
+        for lam in MOE_CLUSTER_LAMS:
+            for q in halves[n]["select"]:
+                gain[lam][c_dev[n][pos[q]]] += weight[n] * by_lam[lam][n][q]
+    lam_c = [max(MOE_CLUSTER_LAMS, key=lambda lam: gain[lam][c]) for c in range(K)]
+    pq["memory_clusters_lambda_per_cluster"] = [{n: {q: by_lam[lam_c[c_dev[n][i]]][n][q] for i, q in enumerate(sets[n]["dev_qids"])}
+                                                 for n in DATASETS}]
+    out["picks"]["memory_clusters_lambda_per_cluster"] = {"lam_per_cluster": lam_c,
+                                                          "clusters_per_lam": {str(lam): lam_c.count(lam) for lam in MOE_CLUSTER_LAMS}}
+    for arm in ["memory_random_clusters", "memory_oracle_dataset", "memory_clusters_lambda_per_cluster"]:
+        out["select"][arm] = half(pq[arm][0], "select")
+    out["seconds"]["memory_controls"] = time.time() - t0
+    print("controls select", {a: round(out["select"][a]["macro"], 2) for a in pq}, "| lambda per cluster", lam_c, flush=True)
+
+    # log_size_curve: memory_pooled at its pick on stratified subsets of the log
+    t0 = time.time()
+    curve = out["log_size_curve"] = {}
+    for frac in LOG_FRACTIONS:
+        rows = [half(per_query(with_memory(base, k_pool, lam_pool, rows=torch.from_numpy(stratified_subset(src, frac, s)))), "report")
+                for s in LOG_SEEDS]
+        curve[str(frac)] = {"log_rows": len(stratified_subset(src, frac, LOG_SEEDS[0])), "seeds": LOG_SEEDS,
+                            **{c: {"subsets": [r[c] for r in rows], "mean": mean(r[c] for r in rows), "std": stdev(r[c] for r in rows)}
+                               for c in rows[0]}}
+    out["seconds"]["log_size_curve"] = time.time() - t0
+    print("log size curve (report macro)", {f: round(v["macro"]["mean"], 2) for f, v in curve.items()}, flush=True)
+    _save(out, path)
+
+    # memory_on_k1: the memory_clusters pick on top of the phase 3 adapters
+    t0 = time.time()
+    for seed in K1_SEEDS:
+        model = None
+        gc.collect()  # the previous model sits in a reference cycle: free it before loading the next
+        torch.cuda.empty_cache()
+        model = SentenceTransformer(DENSE_MODEL, revision=DENSE_REVISION, device=DEVICE)
+        model.max_seq_length = MAX_LENGTH
+        model.load_adapter(adapters[seed])
+        E = {n: (enc(model, s["dev_texts"]), enc(model, s["texts"])) for n, s in sets.items()}
+        pq.setdefault("memory_on_k1", []).append(per_query(with_memory(E, k_cl, lam_cl, clusters=picked)))
+    out["select"]["memory_on_k1"] = seed_mean(pq["memory_on_k1"], "select")
+    out["fallback_share_report"]["memory_on_k1"] = out["fallback_share_report"]["memory_clusters"]
+    out["seconds"]["memory_on_k1"] = time.time() - t0
+    print("memory_on_k1 select", out["select"]["memory_on_k1"], flush=True)
+    _save(out, path)
+
+    # moe_lora: one phase 3 LoRA expert per k-means cluster, hard routing, base fallback
+    t0 = time.time()
+    c_tr, off_tr = route(keys, centroids, threshold)
+    routes = {n: route(torch.from_numpy(base[n][0]), centroids, threshold) for n in DATASETS}
+    moe = {lam: [] for lam in MOE_WISE}  # per lambda, per seed: {name: (dev, train)}
+    for seed in K1_SEEDS:
+        E = {lam: {n: (base[n][0].copy(), base[n][1].copy()) for n in DATASETS} for lam in MOE_WISE}  # fallback rows stay base
+        for c in range(K):
+            sub = {}
+            for i, n in enumerate(DATASETS):
+                rows = (np.flatnonzero((labels.numpy() == c) & (src == i)) - offset[n]).tolist()
+                if rows:
+                    s, r = sets[n], torch.tensor(rows, device=DEVICE)
+                    sub[n] = {**s, "texts": [s["texts"][j] for j in rows], "idx": s["idx"][r], "z": s["z"][r], "mask": s["mask"][r]}
+            model = None  # lets student() free the previous one
+            model = student(seed)
+            loss = [x for _, x in train(model, sub, **pick3)]
+            out["losses"].setdefault("moe_lora", {}).setdefault(str(seed), []).append(loss)
+            adapter = f"cache/adapters/moe_{teachers}_K{K}_c{c}_seed{seed}"
+            model.transformers_model.save_pretrained(adapter)  # PEFT adapter only
+            out["adapter_sha256"][adapter] = _sha256(f"{adapter}/adapter_model.safetensors")
+            for lam in sorted(MOE_WISE, reverse=True):  # 1.0 first: the expert as trained
+                scale_lora(model, lam)
+                for n, s in sets.items():
+                    dev_rows = np.flatnonzero((routes[n][0] == c).numpy() & ~routes[n][1].numpy())
+                    tr_rows = np.flatnonzero((c_tr == c).numpy() & ~off_tr.numpy() & (src == DATASETS.index(n))) - offset[n]
+                    if len(dev_rows):
+                        E[lam][n][0][dev_rows] = enc(model, [s["dev_texts"][j] for j in dev_rows])
+                    if len(tr_rows):
+                        E[lam][n][1][tr_rows] = enc(model, [s["texts"][j] for j in tr_rows])
+            print("seed", seed, "expert", c, "train rows", sum(len(v["texts"]) for v in sub.values()), "loss", [round(x, 4) for x in loss], flush=True)
+        for lam in MOE_WISE:
+            moe[lam].append(E[lam])
+        _save(out, path)
+    wise_grid = {lam: [per_query({n: e[0] for n, e in E.items()}) for E in moe[lam]] for lam in MOE_WISE}
+    pq["moe_lora"], emb["moe_lora"] = wise_grid[1.0], moe[1.0]
+    out["grids"]["moe_lora_wise"] = [{"lam": lam, "select": seed_mean(ps, "select")} for lam, ps in wise_grid.items()]
+    lam_w = max(MOE_WISE, key=lambda lam: seed_mean(wise_grid[lam], "select")["macro"])
+    pq["moe_lora_wise"], emb["moe_lora_wise"] = wise_grid[lam_w], moe[lam_w]
+    out["picks"]["moe_lora_wise"] = {"lam": lam_w}
+    for arm in ["moe_lora", "moe_lora_wise"]:
+        out["select"][arm] = seed_mean(pq[arm], "select")
+    on = max(["moe_lora", "moe_lora_wise"], key=lambda a: out["select"][a]["macro"])  # first wins ties
+    pq["moe_lora_memory"] = [per_query(with_memory(E, k_cl, lam_cl, clusters=picked)) for E in emb[on]]
+    out["select"]["moe_lora_memory"] = seed_mean(pq["moe_lora_memory"], "select")
+    out["picks"]["moe_lora_memory"] = {"on": on, "K": K, "k": k_cl, "lam": lam_cl, "threshold_percentile": p_cl}
+    for arm in ["moe_lora", "moe_lora_wise", "moe_lora_memory"]:
+        out["fallback_share_report"][arm] = out["fallback_share_report"]["memory_clusters"]
+    out["seconds"]["moe_lora"] = time.time() - t0
+    print("moe_lora select", {a: round(out["select"][a]["macro"], 2) for a in ["moe_lora", "moe_lora_wise", "moe_lora_memory"]}, flush=True)
+    model = None
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    # report half only
+    avg = {a: {n: {q: mean(p[n][q] for p in ps) for q in ps[0][n]} for n in DATASETS} for a, ps in pq.items()}
+    out["report"], out["p_value_report"], out["per_query_dense_seed_mean"] = {}, {}, avg
+    rep = lambda a, n: [avg[a][n][q] for q in halves[n]["report"]]
+    # weights 1 / (3 x report size): the sum of the weighted differences is the macro difference
+    macro_w = lambda a: sum(([v / (len(DATASETS) * len(halves[n]["report"])) for v in rep(a, n)] for n in DATASETS), [])
+    for a, ps in pq.items():
+        rows = [half(p, "report") for p in ps]
+        out["report"][a] = {c: {"seeds": [r[c] for r in rows], "mean": mean(r[c] for r in rows),
+                                "std": stdev(r[c] for r in rows) if len(rows) > 1 else None} for c in rows[0]}
+        out["p_value_report"][a] = {f"vs_{ref}": {**{n: paired_randomization(rep(a, n), rep(ref, n)) for n in DATASETS},
+                                                  "macro": paired_randomization(macro_w(a), macro_w(ref))}
+                                    for ref in ["base", "memory_pooled"] if ref != a}
+    cl, po = out["report"]["memory_clusters"]["macro"]["mean"], out["report"]["memory_pooled"]["macro"]["mean"]
+    p_gate = out["p_value_report"]["memory_clusters"]["vs_memory_pooled"]["macro"]
+    p_fb = paired_randomization(macro_w("memory_clusters"), macro_w("memory_pooled_fallback"))
+    out["gate"] = {"picked_K": K, "macro_memory_clusters": cl, "macro_memory_pooled": po, "p_macro": p_gate,
+                   "macro_memory_pooled_fallback": out["report"]["memory_pooled_fallback"]["macro"]["mean"],
+                   "p_macro_vs_memory_pooled_fallback": p_fb, "pass": K > 1 and cl > po and p_gate < 0.05}
+    out["seconds"]["total"] = time.time() - start
+    out["versions"] = {lib: version(lib) for lib in [*LIBS, "scikit-learn"]}
+    _save(out, path)
+    peak_memory()  # the RAM limit still fails the run, after the results are on disk
+
+    cols = [*DATASETS, "macro"]
+    print(f"\n{'dense nDCG@10, report half':<36}" + "".join(f"{c:>16}" for c in cols) + f"{'select macro':>14}  p macro vs base / vs memory_pooled")
+    for a, r in out["report"].items():
+        cell = lambda c: f"{r[c]['mean']:.2f}" + (f" +-{r[c]['std']:.2f}" if r[c]["std"] is not None else "")
+        p = out["p_value_report"][a]
+        print(f"{a:<36}" + "".join(f"{cell(c):>16}" for c in cols) + f"{out['select'][a]['macro']:>14.2f}  "
+              + " / ".join(f"{p[k]['macro']:.3f}" if k in p else "-" for k in ["vs_base", "vs_memory_pooled"]))
+    print("log size curve, report macro mean +- std:", {f: f"{v['macro']['mean']:.2f} +-{v['macro']['std']:.2f}" for f, v in curve.items()})
+    print("picks:", out["picks"])
+    print("fallback share (report, pooled):", {a: round(v["pooled"], 3) for a, v in out["fallback_share_report"].items()})
+    print("gate:", "PASS" if out["gate"]["pass"] else "FAIL", out["gate"], "-", MOE_GATE)
+    print(f"peak VRAM {out['peak_vram_gb']:.2f} GB, peak RAM {out['peak_ram_gb']:.2f} GB, {out['seconds']['total'] / 60:.0f} min")
+
+
 def label_free(points, members):
     """Could a judge have made the stage A selection without labels? points: one dict per
     (config, epoch) with dense, macro_dense, judge and macro_judge from dev_eval. Per judge: rank
@@ -802,8 +1151,10 @@ def _sha256(path):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["baselines", "teacher-dev", "label-train", "lora-k1", "drift", "fusion-dev", "lora-3b"])
-    parser.add_argument("--teachers", choices=list(K1_TEACHERS), default="ensemble", help="lora-k1, drift and lora-3b only")
+    parser.add_argument("command", choices=["baselines", "teacher-dev", "label-train", "lora-k1", "drift", "fusion-dev", "lora-3b",
+                                            "memory-moe"])
+    parser.add_argument("--teachers", choices=list(K1_TEACHERS), default="ensemble", help="lora-k1, drift, lora-3b and memory-moe only")
     args = parser.parse_args()
     {"baselines": baselines, "teacher-dev": teacher_dev, "label-train": label_train, "fusion-dev": fusion_dev,
-     "lora-k1": lambda: lora_k1(args.teachers), "drift": lambda: drift(args.teachers), "lora-3b": lambda: lora_3b(args.teachers)}[args.command]()
+     "lora-k1": lambda: lora_k1(args.teachers), "drift": lambda: drift(args.teachers), "lora-3b": lambda: lora_3b(args.teachers),
+     "memory-moe": lambda: memory_moe(args.teachers)}[args.command]()
