@@ -28,7 +28,8 @@ Conventions:
 | ext. 1 | Label-free judge | none (observational) | measured with gte run | `runs/lora_k1_gte.json` |
 | ext. 2 | Corpus change (drift) | none | measured with gte; inconclusive | `runs/drift_gte.json` (`7d8cb07`) |
 | 3b | A better student (arms on dev halves) | none | measured with both teachers: trained arms unstable; the memory replicates (+0.69 / +0.60 over base) | `runs/lora_3b_gte.json` (`9ec7d0e`), `runs/lora_3b_ensemble.json` (`60f45fe`) |
-| 4-7 | MoE, reassignment, growth, final test | see plan | not started | the plan |
+| 4 | Memory experts (redesigned after 3b) | clustered memory > pooled memory, macro p < 0.05, K > 1 | **failed**: a single pooled memory suffices; gain grows with log size | `runs/memory_moe_ensemble.json` (`ed66c6f`) |
+| 5-7 | Reassignment, growth, final test | see plan | not started; scope under discussion | the plan |
 | ext. 3 | Output-vector adapter for closed API embeddings | none | not started | the plan |
 
 ---
@@ -58,7 +59,7 @@ Language: English first. Evaluation: BEIR nDCG@10 on NFCorpus, SciFact and FiQA-
 | # | Claim | Current support |
 |---|---|---|
 | C1 | A query-only LoRA distilled from a cross-encoder on an unlabelled question log improves a 33M dense retriever without re-indexing. | **Weak, dev only.** gte-only teacher: +0.96 / +0.03 / +0.40 dense nDCG@10 (macro +0.46), paired p = 0.043 / 0.986 / 0.545 (`runs/lora_k1_gte.json`). The registered main teacher (ensemble) has not been run yet. |
-| C2 | A mixture of query-side experts discovered from the questions beats a single generalist adapter. | **Not tested** (phase 4). |
+| C2 | A mixture of query-side experts discovered from the questions beats a single generalist adapter. | **Not supported** (phase 4, section 5.8): neither memory experts nor LoRA experts beat a single pooled memory. |
 | C3 | New experts can be added for new question types without hurting old ones. | **Not tested** (phase 6). |
 | C4 | Tier 1: beat every published model of the same size and the best hybrid of the base model. Tier 2: beat models 4-10x larger. Tier 3 (NV-Embed-v2, supervised): recorded, not promised. | **Not tested** (test split reserved for phase 7). Note: on the phase 1 harness check, the base hybrid alone is already at or above the tier 1 single-model numbers (section 5.1), so tier 1 must be read as "beat the base hybrid". |
 | C5 | A query adapter trained on a corpus snapshot still helps on documents indexed later, with no retraining. | **Inconclusive** (`runs/drift_gte.json`, section 5.6). |
@@ -683,6 +684,47 @@ Picks (on `select`): wise lambda 0.5; capacity lr 1e-3, tau 0.05, n_neg 0, 1 epo
 - By the phase rule, the phase 4 student with the registered teacher is memory over k1 (select
   macro 48.43). Given that the LoRA alone does not hold up on `report`, the scope of phase 4 is
   under discussion (section 10).
+
+---
+
+### 5.8 Phase 4: memory experts (registered teacher)
+
+Source: `runs/memory_moe_ensemble.json` (run at `dd22b01` on a Kaggle T4, committed in `ed66c6f`;
+8 min; peak VRAM 1.28 GB; peak RAM 3.57 GB; `missing_pairs` 0). Design decided by the owner after
+phase 3b (memory at the centre, MoE of LoRAs as a control); gate fixed before the run (`MOE_GATE`):
+clustered memory beats the pooled memory on the report macro with a macro-weighted two-sided
+sign-flip p < 0.05, counting only if the picked K > 1. Dense nDCG@10 on `report`.
+
+| Arm | NFCorpus | SciFact | FiQA | Macro | Macro - base | p macro vs base / vs memory_pooled |
+|---|---|---|---|---|---|---|
+| base | 33.48 | 78.12 | 41.27 | 50.96 |  |  |
+| memory_pooled | 34.40 | 78.75 | 41.53 | 51.56 | +0.60 | 0.212 / - |
+| memory_clusters | 34.25 | 78.84 | 41.70 | 51.60 | +0.64 | 0.183 / 0.705 |
+| memory_pooled_fallback | 34.11 | 78.75 | 41.52 | 51.46 | +0.50 | 0.302 / 0.023 |
+| memory_random_clusters | 33.86 | 77.95 | 41.83 | 51.21 | +0.25 | 0.539 / 0.249 |
+| memory_oracle_dataset | 34.39 | 78.75 | 41.51 | 51.55 | +0.60 | 0.232 / 0.664 |
+| memory_clusters_lambda_per_cluster | 34.25 | 78.84 | 41.42 | 51.50 | +0.55 | 0.268 / 0.658 |
+| memory_on_k1 | 34.29 ± 0.08 | 79.51 ± 1.31 | 40.83 ± 0.40 | 51.55 | +0.59 | 0.410 / 0.973 |
+| moe_lora | 33.68 ± 0.32 | 77.99 ± 1.44 | 40.91 ± 0.30 | 50.86 | -0.10 | 0.905 / 0.400 |
+| moe_lora_wise | 33.68 ± 0.32 | 77.99 ± 1.44 | 40.91 ± 0.30 | 50.86 | -0.10 | 0.905 / 0.400 |
+| moe_lora_memory | 34.22 ± 0.30 | 79.79 ± 0.44 | 40.91 ± 0.18 | 51.64 | +0.68 | 0.307 / 0.884 |
+
+Picks on `select`: pooled memory k 20, lambda 0.25; clustered memory K 4, k 20, lambda 0.25,
+threshold at the 10th percentile (8.9% of report questions fall back to base); moe_lora wise
+lambda 1.0.
+
+- **Gate failed**: K = 4 clusters 51.60 vs pooled 51.56, p = 0.705. A single pooled memory
+  suffices (C2 is not supported, neither for memory experts nor for LoRA experts).
+- Clusters are nearly dataset-pure (purity 0.56-1.0 at K = 4), yet routing does not help: kNN over
+  the pooled log already finds same-domain neighbours; the oracle dataset router also ties (51.55).
+- Random clusters are worse (+0.25 vs +0.60): the memory needs genuinely similar neighbours.
+- MoE of LoRA experts (the original design) does not beat base (-0.10); with the memory on top
+  it reaches +0.68, the same as the memory alone.
+- Log-size curve (report macro, 3 subsets per fraction): 10% 50.66 ± 0.23 (below base 50.96), 25%
+  51.19 ± 0.23, 50% 51.26 ± 0.12, 100% 51.56. The gain grows with the log and has not flattened at
+  8,789 questions.
+- Even the best system is not significant on the macro: pooled memory vs base p = 0.212; per
+  dataset only NFCorpus (p = 0.005). The report half of SciFact has 50 questions.
 
 ---
 
