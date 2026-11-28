@@ -38,3 +38,11 @@ def ndcg10(qrels, run):
     scores = pytrec_eval.RelevanceEvaluator(qrels, {"ndcg_cut.10"}).evaluate(run)
     per_query = {qid: scores[qid]["ndcg_cut_10"] if qid in scores else 0.0 for qid in qrels}
     return sum(per_query.values()) / len(per_query), per_query
+
+
+def pick_weight(weights, make_run, qrels):
+    """The weight whose run (make_run(weight) -> pytrec_eval run) has the best mean nDCG@10 on
+    qrels; the first one wins ties. Returns (weight, mean nDCG@10)."""
+    scores = [ndcg10(qrels, make_run(w))[0] for w in weights]
+    best = max(range(len(weights)), key=scores.__getitem__)
+    return weights[best], scores[best]

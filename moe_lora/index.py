@@ -11,7 +11,9 @@ import Stemmer
 import torch
 
 TOP_K = 1000
+QUERY_CHUNK = 512  # queries scored against the corpus at a time: bounds RAM on large query sets
 CACHE = "cache"
+ALPHAS = [i / 10 for i in range(11)]  # convex fusion weights tried on dev
 
 DENSE_MODEL = "BAAI/bge-small-en-v1.5"
 DENSE_REVISION = "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a"
@@ -54,7 +56,7 @@ def dense(docs, queries, cache_name, k=TOP_K):
     q = model.encode(queries, prompt=DENSE_QUERY_PROMPT, batch_size=DENSE_BATCH, normalize_embeddings=True, convert_to_numpy=True)
     del model
     torch.cuda.empty_cache()
-    return _top_k(q @ d.T, k)
+    return [r for s in range(0, len(q), QUERY_CHUNK) for r in _top_k(q[s:s + QUERY_CHUNK] @ d.T, k)]
 
 
 def learned_sparse(docs, queries, cache_name, k=TOP_K):
@@ -75,7 +77,8 @@ def learned_sparse(docs, queries, cache_name, k=TOP_K):
     q = _to_scipy(model.encode_query(queries, batch_size=DENSE_BATCH, convert_to_sparse_tensor=True))
     del model
     torch.cuda.empty_cache()
-    return [{i: s for i, s in r.items() if s > 0} for r in _top_k((q @ d.T).toarray(), k)]
+    return [{i: s for i, s in r.items() if s > 0}
+            for c in range(0, q.shape[0], QUERY_CHUNK) for r in _top_k((q[c:c + QUERY_CHUNK] @ d.T).toarray(), k)]
 
 
 def rrf(a, b, k=60):
@@ -98,6 +101,14 @@ def convex(dense_run, sparse_run, alpha):
         x, y = _minmax(x), _minmax(y)
         fused.append({doc: alpha * x.get(doc, 0.0) + (1 - alpha) * y.get(doc, 0.0) for doc in x.keys() | y.keys()})
     return fused
+
+
+def dev_alpha(dense_run, other_run, qids, doc_ids, dev_qrels):
+    """Convex fusion weight picked on the dev split: runs and qids must be the dev queries only.
+    Returns (alpha, dev nDCG@10)."""
+    from moe_lora.evaluate import pick_weight
+
+    return pick_weight(ALPHAS, lambda a: to_run(qids, doc_ids, convex(dense_run, other_run, a)), dev_qrels)
 
 
 def to_run(qids, doc_ids, results):
