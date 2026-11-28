@@ -65,7 +65,7 @@ def prepare(d, name, qids, teachers, tag, keep=None):
     dev_texts = [d["queries"][q] for q in dev]
     k = max(map(len, z.values()))
     pad = lambda q: k - len(z[q])  # padding repeats the first candidate: a negative drawn there is masked anyway
-    return {"alpha": alpha, "texts": [d["queries"][q] for q in qids],
+    return {"alpha": alpha, "qids": qids, "texts": [d["queries"][q] for q in qids],
             "idx": torch.tensor([[pos[doc] for doc in z[q]] + [pos[next(iter(z[q]))]] * pad(q) for q in qids], device=DEVICE),
             "z": torch.tensor([list(z[q].values()) + [0.0] * pad(q) for q in qids], dtype=torch.float32, device=DEVICE),
             "mask": torch.tensor([[True] * len(z[q]) + [False] * pad(q) for q in qids], device=DEVICE),

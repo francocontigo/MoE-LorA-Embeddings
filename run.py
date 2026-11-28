@@ -1583,6 +1583,314 @@ def cpu_timing():
     print(f"peak RAM {out['peak_ram_gb']:.2f} GB, {out['seconds']['total'] / 60:.1f} min")
 
 
+COS_BINS = [(">=0.95", 0.95, 2.0), ("[0.90,0.95)", 0.90, 0.95), ("[0.80,0.90)", 0.80, 0.90), ("<0.80", -2.0, 0.80)]
+SMOOTH_NEIGHBOURS, SMOOTH_RANDOM_PAIRS, SMOOTH_SEED = 20, 20_000, 0
+JACCARD_NEAR = 0.8
+CACHE_RULE = ("Pre-registered before the memory-lab run: the memory is labelled cache-like if >= 70% of the LOO macro gain "
+              "(hybrid if the hybrid select->report pick kept a positive macro delta over base hybrid on report, else dense) "
+              "comes from questions whose nearest other log question has cosine >= 0.90, OR from the top quintile of that "
+              "cosine (per dataset). Share = sum over those questions of w * gain / sum over all of w * gain, w = 1 / (3 x "
+              "dataset size), i.e. its part of the macro gain. The rule applies only when that macro gain is > 0.")
+
+
+def loo_mask(rows, n):
+    """Leave-one-out mask for experts.memory: query i (log row rows[i]) may use every one of the n
+    log rows except its own."""
+    import torch
+
+    return torch.arange(n)[None] != torch.as_tensor(rows)[:, None]
+
+
+def knn_stats(q, keys, k, temp=0.05, mask=None):
+    """The neighbour lookup of experts.memory (top-k keys by cosine, masked keys excluded,
+    softmax(sim / temp)): per query the cosine of the nearest allowed key, the entropy of the
+    weights (LADER's ENT(Q)) and the top-k row indices. Torch in, numpy out."""
+    import torch
+
+    sim = q @ keys.T
+    if mask is not None:
+        sim = sim.masked_fill(~mask, float("-inf"))
+    top, i = sim.topk(k, dim=1)
+    w = torch.softmax(top / temp, -1)
+    return top[:, 0].numpy(), -(w * torch.log(w.clamp_min(1e-30))).sum(1).numpy(), i.numpy()
+
+
+def strata(gain, nn):
+    """Per-query gains of one dataset grouped by nearest-neighbour cosine nn: rank quintiles (the
+    stable ascending order cut in 5 by np.array_split; the last is the top) and COS_BINS. Per group:
+    count, mean gain, share helped (gain > 0) and hurt (gain < 0). Returns (table, top-quintile mask)."""
+    import numpy as np
+
+    gain, nn = np.asarray(gain, float), np.asarray(nn, float)
+
+    def row(m):
+        if not m.any():
+            return {"n": 0, "mean_gain": None, "help": None, "hurt": None}
+        return {"n": int(m.sum()), "mean_gain": float(gain[m].mean()), "help": float((gain[m] > 0).mean()), "hurt": float((gain[m] < 0).mean())}
+
+    quint, top = [], None
+    for g in np.array_split(np.argsort(nn, kind="stable"), 5):
+        top = np.zeros(len(gain), bool)
+        top[g] = True
+        quint.append({"nn_cos_min": float(nn[g].min()), "nn_cos_max": float(nn[g].max()), **row(top)})
+    return {"quintiles": quint, "bins": {lab: row((nn >= lo) & (nn < hi)) for lab, lo, hi in COS_BINS}}, top
+
+
+def memory_lab(teachers):
+    """Nodes A1 and A4: what the pooled memory does. Setup exactly as memory_moe (base = student(0),
+    free vectors by fit_free, pooled log of the three train sets). dense: MEMORY grid on dev,
+    two_way vs base. hybrid: the same dense runs fused with BM25 (convex, alpha fixed to
+    runs/teacher_dev.json), two_way vs base hybrid. loo: every train question as a query with its
+    own log row masked, at the dense and hybrid select->report picks, scored with the train qrels
+    (evaluation only). strata: gain by nearest-neighbour cosine; CACHE_RULE. smoothness: cosine of
+    residuals vs cosine of questions among near neighbours of the train log, and random pairs."""
+    cap_vram()
+    from statistics import NormalDist, mean, stdev
+
+    import numpy as np
+    import torch
+
+    from moe_lora.data import DATASETS, check_leakage, dev_halves, load
+    from moe_lora.evaluate import paired_randomization
+    from moe_lora.experts import fit_free, memory, prepare, student
+    from moe_lora.index import DENSE_BATCH, DENSE_QUERY_PROMPT, bm25, convex, search, to_run
+    from moe_lora.teacher import ENSEMBLE
+
+    members = K1_TEACHERS[teachers] or ENSEMBLE
+    with open("runs/teacher_dev.json") as f:
+        alpha = json.load(f)["alpha"]
+    with open(f"runs/memory_moe_{teachers}.json") as f:
+        moe = json.load(f)
+    moe_ref, moe_pick = moe["report"]["memory_pooled"]["macro"]["mean"], moe["picks"]["memory_pooled"]
+    del moe
+    start = t0 = time.time()
+    path = f"runs/memory_lab_{teachers}.json"
+    out = {"git_commit": _git("rev-parse", "HEAD"), "git_dirty": bool(_git("status", "--porcelain", "-uall", "--", ".", ":!runs")),
+           "teachers": members, "grid_space": {"memory": MEMORY}, "cache_rule": CACHE_RULE, "alpha": alpha,
+           "settings": {"setup": "as memory_moe: prepare on the train questions of the three datasets, base = student(0), free "
+                        "vectors experts.fit_free defaults (60 steps), pooled log: keys = base train embeddings, residual = free - "
+                        "base train embedding, softmax(sim / 0.05) over the top k",
+                        "dense": "dense top-1000, dev; two_way over MEMORY, ref = base",
+                        "hybrid": "convex(dense top-1000, BM25 top-1000, alpha) with alpha = runs/teacher_dev.json alpha[name], the "
+                        "deployed hybrid's weight, the same for base and memory; that alpha was picked on the full dev before this "
+                        "work; two_way over MEMORY on the hybrid metric, ref = base hybrid",
+                        "loo": "every train question as a query, its own log row masked (experts.memory mask), (k, lambda) = the "
+                        "select->report picks of dense and hybrid (never picked on LOO); duplicates of a question's text stay in the log",
+                        "train qrels": "evaluation of LOO only; the log, residuals and picks never read them",
+                        "ci": "95% normal CI of the mean per-query difference, mean +- z * sd / sqrt(n) (sample sd); macro: weights "
+                        "1 / (3 x n_dataset), sd = sqrt(sum over datasets of sd_n^2 / n_n) / 3",
+                        "p": "paired_randomization (10,000 sign flips, seed 0); macro over the concatenated weighted values as macro_w",
+                        "strata": "dev: report half at the select->report picks (gain = memory - base nDCG@10, x100); loo: all train "
+                        "questions; nn_cos = cosine of the nearest log key (LOO: excluding the own row); entropy of the softmax "
+                        "weights over the pick's top k; quintiles per dataset",
+                        "jaccard": f"share of dev questions (all dev) with a train question of the pooled log at token Jaccard >= "
+                        f"{JACCARD_NEAR} (lowercased whitespace tokens)",
+                        "smoothness": f"per dataset's train log: each question's {SMOOTH_NEIGHBOURS} nearest other questions by base "
+                        "cosine (ordered pairs, both directions kept), binned by question cosine in bins of 0.05 from 0.5 to 1.0 "
+                        f"(bin index floor((cos - 0.5) / 0.05) clipped to 9; below 0.5 apart); mean cos(residual_i, residual_j); "
+                        f"baseline {SMOOTH_RANDOM_PAIRS} random same-dataset pairs i != j, np.random.default_rng({SMOOTH_SEED})"},
+           "queries_train": {}, "missing_pairs": {}, "halves": {}, "seconds": {}, "losses": {}}
+    _save(out, path)  # the rule on disk before any result
+    sets, halves, train_bm25, train_qrels = {}, {}, {}, {}
+    for name in DATASETS:
+        d = load(name)
+        check_leakage(d["queries"], d["qrels"])
+        sets[name] = s = prepare(d, name, list(d["qrels"]["train"]), members, f"{name}-train")  # exactly as phase 3
+        if s["alpha"] != alpha[name]:
+            raise ValueError("alpha differs from runs/teacher_dev.json")
+        halves[name] = dev_halves(name, s["dev_qids"])
+        train_bm25[name] = bm25(d["docs"], s["texts"])
+        train_qrels[name] = {q: d["qrels"]["train"][q] for q in s["qids"]}  # LOO evaluation only
+        out["queries_train"][name], out["missing_pairs"][name] = len(s["texts"]), s["missing_pairs"]
+        out["halves"][name] = {h: len(q) for h, q in halves[name].items()}
+        print(name, "ready", flush=True)
+    del d
+    peak_memory()
+    out["seconds"]["prepare"] = time.time() - t0
+
+    t0 = time.time()
+    model = student(0)
+    enc = lambda texts: model.encode(texts, prompt=DENSE_QUERY_PROMPT, batch_size=DENSE_BATCH, normalize_embeddings=True, convert_to_numpy=True)
+    base = {n: (enc(s["dev_texts"]), enc(s["texts"])) for n, s in sets.items()}
+    model = None
+    free = {}
+    for n, s in sets.items():
+        free[n], out["losses"][n] = fit_free(base[n][1], s)
+    keys = torch.from_numpy(np.concatenate([base[n][1] for n in DATASETS]))
+    res = torch.from_numpy(np.concatenate([free[n] - base[n][1] for n in DATASETS]))
+    N = len(keys)
+    offset = dict(zip(DATASETS, np.cumsum([0] + [len(sets[n]["texts"]) for n in DATASETS]).tolist()))
+    out["seconds"]["base_and_free"] = time.time() - t0
+    print("free fit loss", out["losses"], flush=True)
+
+    def score(D, bm, qids, s, qrels, a, chunk=1000):  # -> (dense, hybrid) {qid: nDCG@10}
+        dense, hyb = {}, {}
+        for c in range(0, len(qids), chunk):
+            r, ids = search(D[c:c + chunk], s["docs"]), qids[c:c + chunk]
+            q = {x: qrels[x] for x in ids}
+            dense.update(ndcg10(q, to_run(ids, s["doc_ids"], r))[1])
+            hyb.update(ndcg10(q, to_run(ids, s["doc_ids"], convex(r, bm[c:c + chunk], a)))[1])
+        return dense, hyb
+
+    def dev_scores(D):  # D {name: dev embeddings} -> (dense pq, hybrid pq)
+        r = {n: score(D[n], s["dev_bm25"], s["dev_qids"], s, s["dev_qrels"], alpha[n]) for n, s in sets.items()}
+        return {n: v[0] for n, v in r.items()}, {n: v[1] for n, v in r.items()}
+
+    def dev_memory(k, lam):
+        return {n: memory(torch.from_numpy(base[n][0]), torch.from_numpy(base[n][0]), keys, res, k, lam).numpy() for n in DATASETS}
+
+    rnd = lambda p: {n: {q: round(v, 6) for q, v in x.items()} for n, x in p.items()}
+    cfg_name = lambda g: f"k{g['k']}_lam{g['lam']}"
+
+    # dense and hybrid on dev
+    t0 = time.time()
+    base_dense, base_hyb = dev_scores({n: base[n][0] for n in DATASETS})
+    grid_dense, grid_hyb = {}, {}
+    for g in MEMORY:
+        grid_dense[cfg_name(g)], grid_hyb[cfg_name(g)] = dev_scores(dev_memory(**g))
+    zero_dense, zero_hyb = dev_scores(dev_memory(MEMORY[0]["k"], 0.0))
+    out["check_lambda0"] = {m: max(abs(z[n][q] - b[n][q]) for n in DATASETS for q in b[n])
+                            for m, z, b in [("dense", zero_dense, base_dense), ("hybrid", zero_hyb, base_hyb)]}
+    out["dense"] = {"two_way": two_way(grid_dense, halves, ref=base_dense)}
+    # same configuration as memory_moe's pick: CPU and T4 residuals differ in the last digits, so the pick
+    # itself can flip on a near-tie and is recorded separately
+    mine = out["dense"]["two_way"]["grid"][cfg_name(moe_pick)]["report"]["macro"]
+    out["dense"]["reproduction"] = {"config": cfg_name(moe_pick), "report_macro_here": mine, "report_macro_memory_moe": moe_ref,
+                                    "diff": mine - moe_ref, "pass": abs(mine - moe_ref) <= 0.05,
+                                    "pick_here": out["dense"]["two_way"]["select->report"]["pick"],
+                                    "same_pick": out["dense"]["two_way"]["select->report"]["pick"] == cfg_name(moe_pick)}
+    out["hybrid"] = {"two_way": two_way(grid_hyb, halves, ref=base_hyb)}
+    out["seconds"]["dense_and_hybrid"] = time.time() - t0  # one search per config feeds both
+    out["per_query_dev"] = {"dense": {"base": rnd(base_dense), **{c: rnd(p) for c, p in grid_dense.items()}},
+                            "hybrid": {"base": rnd(base_hyb), **{c: rnd(p) for c, p in grid_hyb.items()}}}
+    _print_two_way("dense", out["dense"]["two_way"])
+    _print_two_way("hybrid", out["hybrid"]["two_way"])
+    print("reproduction", out["dense"]["reproduction"], "| lambda 0 check", out["check_lambda0"], flush=True)
+    _save(out, path)
+
+    parse = lambda c: {"k": int(c.split("_")[0][1:]), "lam": float(c.split("_lam")[1])}
+    picks = {m: parse(out[m]["two_way"]["select->report"]["pick"]) for m in ["dense", "hybrid"]}
+    out["picks"] = picks
+    hybrid_gain = out["hybrid"]["two_way"]["select->report"]["delta"]["macro"] > 0
+
+    # loo
+    t0 = time.time()
+    z = NormalDist().inv_cdf(0.975)
+    loo_pq = {m: {"base": {}, "memory": {}} for m in ["dense", "hybrid"]}
+    loo_knn = {m: {} for m in ["dense", "hybrid"]}
+    out["loo"] = {"duplicate_texts": {n: len(s["texts"]) - len(set(s["texts"])) for n, s in sets.items()}, "picks": picks}
+    for n, s in sets.items():
+        q = torch.from_numpy(base[n][1])
+        mask = loo_mask(torch.arange(offset[n], offset[n] + len(q)), N)
+        b = score(base[n][1], train_bm25[n], s["qids"], s, train_qrels[n], alpha[n])
+        done = {}
+        for m, i in [("dense", 0), ("hybrid", 1)]:
+            key = (picks[m]["k"], picks[m]["lam"])
+            if key not in done:
+                done[key] = score(memory(q, q, keys, res, *key, mask=mask).numpy(), train_bm25[n], s["qids"], s, train_qrels[n], alpha[n])
+            loo_pq[m]["base"][n], loo_pq[m]["memory"][n] = b[i], done[key][i]
+            nn, ent, _ = knn_stats(q, keys, picks[m]["k"], mask=mask)
+            loo_knn[m][n] = {"nn_cos": dict(zip(s["qids"], nn.tolist())), "entropy": dict(zip(s["qids"], ent.tolist()))}
+        print(n, "loo done", flush=True)
+    del mask
+
+    def paired_stats(mem, ref, qids):  # qids {name: [qid]} -> per dataset and macro: gain x100, p, CI
+        r, sds = {}, {}
+        for n in DATASETS:
+            d = [mem[n][x] - ref[n][x] for x in qids[n]]
+            sd = stdev(d)
+            sds[n] = (sd, len(d))
+            r[n] = {"n": len(d), "gain": 100 * mean(d), "ci95": [100 * (mean(d) - z * sd / len(d) ** 0.5), 100 * (mean(d) + z * sd / len(d) ** 0.5)],
+                    "p": paired_randomization([mem[n][x] for x in qids[n]], [ref[n][x] for x in qids[n]])}
+        w = lambda p: [p[n][x] / (len(DATASETS) * len(qids[n])) for n in DATASETS for x in qids[n]]
+        g = mean(r[n]["gain"] for n in DATASETS)
+        half = 100 * z * sum(sd ** 2 / k for sd, k in sds.values()) ** 0.5 / len(DATASETS)
+        r["macro"] = {"gain": g, "ci95": [g - half, g + half], "p": paired_randomization(w(mem), w(ref))}
+        return r
+
+    all_train = {n: s["qids"] for n, s in sets.items()}
+    for m in ["dense", "hybrid"]:
+        out["loo"][m] = paired_stats(loo_pq[m]["memory"], loo_pq[m]["base"], all_train)
+    out["per_query_loo"] = {m: {"base": rnd(v["base"]), "memory": rnd(v["memory"]), "nn_cos": rnd({n: x["nn_cos"] for n, x in loo_knn[m].items()}),
+                                "entropy": rnd({n: x["entropy"] for n, x in loo_knn[m].items()})} for m, v in loo_pq.items()}
+    out["seconds"]["loo"] = time.time() - t0
+    print("loo", {m: {c: round(out["loo"][m][c]["gain"], 3) for c in [*DATASETS, "macro"]} for m in ["dense", "hybrid"]}, flush=True)
+    _save(out, path)
+
+    # strata
+    t0 = time.time()
+    rep = {n: halves[n]["report"] for n in DATASETS}
+    dev_pos = {n: {x: i for i, x in enumerate(s["dev_qids"])} for n, s in sets.items()}
+    out["strata"] = {"dev": {}, "loo": {}}
+    for m in ["dense", "hybrid"]:
+        c = cfg_name(picks[m])
+        mem_dev = (grid_dense if m == "dense" else grid_hyb)[c]
+        ref_dev = base_dense if m == "dense" else base_hyb
+        for split, qids, mem, ref, knn in [("dev", rep, mem_dev, ref_dev, None), ("loo", all_train, loo_pq[m]["memory"], loo_pq[m]["base"], loo_knn[m])]:
+            per, wg, wg90, wgtop = {}, 0.0, 0.0, 0.0
+            for n in DATASETS:
+                if knn is None:
+                    nn, ent, _ = knn_stats(torch.from_numpy(base[n][0]), keys, picks[m]["k"])
+                    nn, ent = nn[[dev_pos[n][x] for x in qids[n]]], ent[[dev_pos[n][x] for x in qids[n]]]
+                else:
+                    nn, ent = np.array([knn[n]["nn_cos"][x] for x in qids[n]]), np.array([knn[n]["entropy"][x] for x in qids[n]])
+                gain = 100 * np.array([mem[n][x] - ref[n][x] for x in qids[n]])
+                table, top = strata(gain, nn)
+                w = 1 / (len(DATASETS) * len(gain))
+                wg, wg90, wgtop = wg + w * gain.sum(), wg90 + w * gain[nn >= 0.90].sum(), wgtop + w * gain[top].sum()
+                per[n] = {"mean_nn_cos": float(nn.mean()), "mean_entropy": float(ent.mean()), "share_nn_cos_ge_0.90": float((nn >= 0.90).mean()),
+                          **table, "by_entropy_quintile": strata(gain, ent)[0]["quintiles"]}
+            out["strata"][split][m] = {"pick": picks[m], "per_dataset": per, "macro_gain": wg,
+                                       "share_of_macro_gain_nn_cos_ge_0.90": wg90 / wg if wg else None,
+                                       "share_of_macro_gain_top_quintile": wgtop / wg if wg else None}
+    tok = lambda t: set(t.lower().split())
+    log_tokens = [tok(t) for n in DATASETS for t in sets[n]["texts"]]
+    jac = lambda a, b: len(a & b) / len(a | b) if a | b else 1.0
+    out["strata"]["dev_near_duplicate_jaccard"] = {n: mean(any(jac(tok(t), b) >= JACCARD_NEAR for b in log_tokens) for t in s["dev_texts"])
+                                                   for n, s in sets.items()}
+    basis = "hybrid" if hybrid_gain else "dense"
+    lo = out["strata"]["loo"][basis]
+    s90, stop = lo["share_of_macro_gain_nn_cos_ge_0.90"], lo["share_of_macro_gain_top_quintile"]
+    out["cache_like"] = {"basis": basis, "hybrid_kept_gain": hybrid_gain, "loo_macro_gain": lo["macro_gain"], "share_nn_cos_ge_0.90": s90,
+                         "share_top_quintile": stop, "cache_like": bool(lo["macro_gain"] > 0 and (s90 >= 0.7 or stop >= 0.7))}
+    out["seconds"]["strata"] = time.time() - t0
+    print("cache rule", out["cache_like"], flush=True)
+    _save(out, path)
+
+    # smoothness (A4)
+    t0 = time.time()
+    out["smoothness"] = {}
+    rng = np.random.default_rng(SMOOTH_SEED)
+    for n in DATASETS:
+        Q = base[n][1]
+        R = res[offset[n]:offset[n] + len(Q)].numpy()
+        R = R / np.linalg.norm(R, axis=1, keepdims=True)
+        S = Q @ Q.T
+        np.fill_diagonal(S, -np.inf)
+        j = np.argpartition(-S, SMOOTH_NEIGHBOURS - 1, axis=1)[:, :SMOOTH_NEIGHBOURS]
+        i = np.repeat(np.arange(len(Q)), SMOOTH_NEIGHBOURS)
+        j = j.ravel()
+        qc, rc = S[i, j], (R[i] * R[j]).sum(1)
+        b = np.clip(np.floor((qc - 0.5) / 0.05).astype(int), 0, 9)
+        bins = {f"[{0.5 + 0.05 * k:.2f},{0.55 + 0.05 * k:.2f}{']' if k == 9 else ')'}": {"n": int(((b == k) & (qc >= 0.5)).sum()),
+                "mean_residual_cos": float(rc[(b == k) & (qc >= 0.5)].mean()) if ((b == k) & (qc >= 0.5)).any() else None} for k in range(10)}
+        low = qc < 0.5
+        ri = rng.integers(len(Q), size=SMOOTH_RANDOM_PAIRS)
+        rj = (ri + 1 + rng.integers(len(Q) - 1, size=SMOOTH_RANDOM_PAIRS)) % len(Q)
+        out["smoothness"][n] = {"bins": bins, "below_0.5": {"n": int(low.sum()), "mean_residual_cos": float(rc[low].mean()) if low.any() else None},
+                                "neighbour_pairs": {"n": len(qc), "mean_question_cos": float(qc.mean()), "mean_residual_cos": float(rc.mean())},
+                                "random_pairs": {"n": SMOOTH_RANDOM_PAIRS, "mean_question_cos": float((Q[ri] * Q[rj]).sum(1).mean()),
+                                                 "mean_residual_cos": float((R[ri] * R[rj]).sum(1).mean())}}
+        del S
+    out["seconds"]["smoothness"] = time.time() - t0
+    out["seconds"]["total"] = time.time() - start
+    out["versions"] = {lib: version(lib) for lib in LIBS}
+    _save(out, path)
+    peak_memory()
+    print("smoothness", {n: {"neighbours": v["neighbour_pairs"], "random": v["random_pairs"]} for n, v in out["smoothness"].items()})
+    print(f"peak RAM {out['peak_ram_gb']:.2f} GB, {out['seconds']['total'] / 60:.1f} min")
+
+
 def label_free(points, members):
     """Could a judge have made the stage A selection without labels? points: one dict per
     (config, epoch) with dense, macro_dense, judge and macro_judge from dev_eval. Per judge: rank
@@ -1628,12 +1936,12 @@ def _sha256(path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=["baselines", "teacher-dev", "label-train", "lora-k1", "drift", "fusion-dev", "lora-3b",
-                                            "memory-moe", "free-ceiling", "fit-diag", "query-baselines", "twostage-scaled", "cpu-timing"])
+                                            "memory-moe", "free-ceiling", "fit-diag", "query-baselines", "twostage-scaled", "cpu-timing", "memory-lab"])
     parser.add_argument("--teachers", choices=list(K1_TEACHERS), default="ensemble",
-                        help="lora-k1, drift, lora-3b, memory-moe, free-ceiling, fit-diag and twostage-scaled only")
+                        help="lora-k1, drift, lora-3b, memory-moe, free-ceiling, fit-diag, twostage-scaled and memory-lab only")
     args = parser.parse_args()
     {"baselines": baselines, "teacher-dev": teacher_dev, "label-train": label_train, "fusion-dev": fusion_dev,
      "lora-k1": lambda: lora_k1(args.teachers), "drift": lambda: drift(args.teachers), "lora-3b": lambda: lora_3b(args.teachers),
      "memory-moe": lambda: memory_moe(args.teachers), "free-ceiling": lambda: free_ceiling(args.teachers),
      "fit-diag": lambda: fit_diag(args.teachers), "query-baselines": query_baselines,
-     "twostage-scaled": lambda: twostage_scaled(args.teachers), "cpu-timing": cpu_timing}[args.command]()
+     "twostage-scaled": lambda: twostage_scaled(args.teachers), "cpu-timing": cpu_timing, "memory-lab": lambda: memory_lab(args.teachers)}[args.command]()

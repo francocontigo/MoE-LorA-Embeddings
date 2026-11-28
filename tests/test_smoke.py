@@ -369,3 +369,58 @@ def test_rocchio_csls():
     assert np.allclose(rocchio(q, docs, k=2, a=0.5), want / np.linalg.norm(want))
     bank = np.array([[1, 0, 0], [0.6, 0.8, 0], [0, 1, 0]], dtype=np.float32)
     assert np.allclose(csls_hub(docs, bank, k=2, chunk=2), [(1 + 0.6) / 2, (1 + 0.8) / 2, 0.0])
+
+
+def test_loo_mask_knn():
+    from moe_lora.experts import memory
+    from run import knn_stats, loo_mask
+
+    torch.manual_seed(0)
+    keys = torch.nn.functional.normalize(torch.randn(12, 6), dim=-1)
+    res = torch.randn(12, 6)
+    rows = torch.arange(3, 9)
+    q = keys[rows]  # each query is its own log row: without the mask it is its own nearest neighbour
+    mask = loo_mask(rows, len(keys))
+    nn, ent, idx = knn_stats(q, keys, k=4, mask=mask)
+    assert not (idx == rows.numpy()[:, None]).any()  # never its own row
+    other = (q @ keys.T).masked_fill(~mask, -2).max(1).values.numpy()
+    assert (nn == other).all() and (nn < 1 - 1e-4).all() and (ent > 0).all() and (ent <= torch.log(torch.tensor(4.0)).item() + 1e-6).all()
+    assert (knn_stats(q, keys, k=4)[2][:, 0] == rows.numpy()).all()  # unmasked: itself first
+    out = memory(q, q, keys, res, 4, 0.5, mask=mask)
+    for i, r in enumerate(rows.tolist()):  # the same as a log with that row deleted
+        keep = torch.arange(len(keys)) != r
+        assert torch.allclose(out[i], memory(q[i:i + 1], q[i:i + 1], keys[keep], res[keep], 4, 0.5)[0], atol=1e-6)
+
+
+def test_memory_lambda0_hybrid_equals_base():
+    from moe_lora.evaluate import ndcg10
+    from moe_lora.experts import memory
+    from moe_lora.index import convex, search, to_run
+
+    torch.manual_seed(0)
+    norm = lambda x: torch.nn.functional.normalize(x, dim=-1)
+    docs, e, keys = norm(torch.randn(40, 8)).numpy(), norm(torch.randn(5, 8)), norm(torch.randn(10, 8))
+    bm = [{i: float(i % 7 + 1) for i in range(j, 40, 3)} for j in range(5)]
+    qids, ids = [f"q{i}" for i in range(5)], [f"d{i}" for i in range(40)]
+    qrels = {q: {f"d{(3 * i) % 40}": 1, f"d{(7 * i + 1) % 40}": 2} for i, q in enumerate(qids)}
+    base = to_run(qids, ids, convex(search(e.numpy(), docs, 20), bm, 0.7))
+    mem = to_run(qids, ids, convex(search(memory(e, e, keys, torch.randn(10, 8), 3, 0.0).numpy(), docs, 20), bm, 0.7))
+    # re-normalizing a unit vector moves the last float bits, so scores match to 1e-6 and nDCG exactly
+    assert ndcg10(qrels, mem)[1] == ndcg10(qrels, base)[1]
+    assert all(mem[q].keys() == base[q].keys() and mem[q][d] == pytest.approx(base[q][d], abs=1e-6) for q in qids for d in base[q])
+
+
+def test_strata():
+    import numpy as np
+
+    from run import strata
+
+    nn = np.array([0.99, 0.5, 0.92, 0.85, 0.7, 0.96, 0.6, 0.91, 0.81, 0.3])
+    gain = np.array([2.0, -1.0, 1.0, 0.0, -2.0, 3.0, 0.0, -1.0, 1.0, 0.0])
+    table, top = strata(gain, nn)
+    assert [q["n"] for q in table["quintiles"]] == [2] * 5
+    assert top.tolist() == (nn >= 0.96).tolist() and table["quintiles"][-1]["mean_gain"] == 2.5
+    b = table["bins"]
+    assert b[">=0.95"]["n"] == 2 and b[">=0.95"]["help"] == 1.0
+    assert b["[0.90,0.95)"] == {"n": 2, "mean_gain": 0.0, "help": 0.5, "hurt": 0.5}
+    assert b["[0.80,0.90)"]["n"] == 2 and b["<0.80"]["n"] == 4 and b["<0.80"]["hurt"] == 0.5
