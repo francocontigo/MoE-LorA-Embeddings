@@ -433,6 +433,26 @@ Found and fixed:
   the repo and Kaggle.
 - Status: not started.
 
+### D21. Decision tree after phase 4 (approved 2026-11-28)
+- **Decision:** before choosing the paper's framing, run block A of cheap CPU lemmas with decision
+  rules fixed in advance; block B (Kaggle) only for nodes the rules activate; then a committed
+  pre-registration and the single test run. Plan file outside the repo ("the plan", next stage).
+- **Block A:** A0 diagnostics as commands (done, 5.10); A1 memory in the hybrid, leave-one-out on
+  the 8,789 train questions (train qrels read for evaluation only, approved by the owner) and
+  stratification by nearest-neighbour similarity; A2 document-space memory (LADER-style with the
+  teacher instead of clicks), static document prior, fixed-scope residuals (TTT-Embed-style) and a
+  per-query gate; A3 memory and a low-rank output adapter (Q-REACT-style) on 2-3 other encoders in
+  the role of a closed API; A4 smoothness of the teacher corrections; A5 scaled twostage (done,
+  closed); A6 cost-quality curve of teacher reranking and a cascade; A7 supervised query LoRA on
+  bge-small as a flagged diagnostic that breaks the label-free premise.
+- **Pre-fixed rules (summary):** the memory framing is dropped (honest empirical study instead) if
+  its hybrid gain is < +0.2 macro or the LOO hybrid CI crosses 0, if a static prior or a fixed-scope
+  residual matches it; it is reframed as a semantic cache if ≥ 70% of the LOO gain comes from
+  questions with nearest-neighbour cosine ≥ 0.90 or the top quintile.
+- **Resources:** local CPU; local GPU allowed up to 1 GB of VRAM by the owner (2026-11-28) for
+  document encoding and training; local RAM budget 10 GB across parallel processes. The method's
+  own caps (2 GB VRAM, 8 GB RAM per process) are unchanged.
+
 ---
 
 ## 5. Results so far
@@ -726,9 +746,62 @@ lambda 1.0.
 - Even the best system is not significant on the macro: pooled memory vs base p = 0.212; per
   dataset only NFCorpus (p = 0.005). The report half of SciFact has 50 questions.
 
+### 5.9 Per-query view of phase 4
+
+Computed from `per_query_dense_seed_mean` of `runs/memory_moe_ensemble.json` over the whole dev
+(which includes the `select` half), against base. Share of dev questions whose nDCG@10 goes up /
+down, and the std of the per-query difference (x100):
+
+| Arm | NFCorpus up / down | SciFact | FiQA | Std of difference (N / S / F) |
+|---|---|---|---|---|
+| memory_pooled | 28.2 / 19.8% | 11.0 / 8.0% | 15.2 / 11.2% | 4.42 / 8.30 / 6.36 |
+| memory_on_k1 | 34.7 / 31.0% | 22.0 / 13.0% | 25.6 / 26.2% | 6.67 / 12.82 / 14.69 |
+| moe_lora | 31.0 / 28.5% | 18.0 / 13.0% | 24.8 / 23.8% | 6.55 / 13.43 / 13.31 |
+
+Trained arms reorder about half of the questions with no net gain; the memory changes 19-48% and
+hurts 8-20%. The memory's select-half gain is +0.63 / +1.28 / +0.47 (macro +0.79) against +0.92 /
++0.63 / +0.26 (macro +0.60) on report: selection shrinkage is already visible.
+
+### 5.10 Block A0: diagnostics as commands (CPU, 2026-11-28)
+
+Code `a5449a9`, results `735c6fe`; every JSON has `git_commit` a5449a9 and `git_dirty` false. All
+runs on the local CPU (i7-11800H). New helper `two_way`: pick on `select` and report on `report`,
+and the reverse; macro-weighted sign-flip p as `MOE_GATE`.
+
+- **Free query vector ceiling** (`runs/free_ceiling_{ensemble,gte}.json`; replaces diagnostic 6.1).
+  Ensemble teacher: the step picked on `select` (20) gives +5.18 / +5.69 / +5.70 on `report`, macro
+  +5.52 (p = 0.0001); reverse direction macro +6.29. gte teacher: report macro +5.06 (step 100),
+  reverse +4.11 (step 60); full-dev deltas at step 500 +3.08 / +2.05 / +8.62, which reproduce 6.1.
+  Top-10 inside the 50 candidates drops from 98-100% (base) to 89-94% at step 20. Transductive
+  (teacher scores on the evaluated questions): an upper bound, not a method. C7's first half ("the
+  frozen index is not the ceiling") now has a repo command.
+- **Fit diagnostic** (`runs/fit_diag_{gte,ensemble}.json`; replaces 6.2). gte adapters at their
+  training tau 0.05: loss reduction train 17.7 / 29.7 / 15.4%, dev 14.1 / 20.8 / 12.3% (reproduces
+  6.2, now over 3 seeds). Ensemble adapters at their training tau 0.02: train 46.9 / 52.7 / 40.8%,
+  dev 38.3 / 41.4 / 25.8%; at tau 0.05 the same adapters barely move the loss, so the loss must be
+  read at the training temperature. Free vectors cut the loss by 80-91% (fit loss in
+  `free_ceiling_*.json`).
+- **Candidate depth** (`runs/fusion_dev.json`, `fusion-dev` extended): top-50 values bit-identical
+  to the previous file; dense+BM25 oracle nDCG@10 65.11 / 99.00 / 76.18 at 100 and 70.83 / 99.00 /
+  82.10 at 200 (as 7.14, now from the command); recall 22.69 / 99.15 / 71.57 at 100.
+- **Rocchio and CSLS** (`runs/query_baselines.json`; replaces 6.3's scratch grids). Rocchio:
+  report macro +0.19 (p = 0.12), reverse −0.32. CSLS: report macro −0.22 (p = 0.69), reverse +0.75
+  (p = 0.094). Neither separates from noise; kept as baselines.
+- **Twostage scaled** (`runs/twostage_scaled_{ensemble,gte}.json`, node A5). λ = 0.25 picked in both
+  directions for both teachers; report macro −0.04 (ensemble, p = 0.90) and −0.10 (gte). λ = 1
+  reproduces the 3b twostage report macro exactly. Shrinking the twostage adapter does not turn it
+  into a gain: the twostage negative is closed; no retraining with a shrunk target.
+- **CPU timing** (`runs/cpu_timing.json`): prepare 26 / 13 / 76 s; fit_free on the 8,789 train
+  questions 12.5 s; one phase 3 training epoch 168 s; encoding documents 24.9 docs/s (bge-small),
+  8.4 docs/s (bge-base), i.e. 0.74 h and 2.21 h for the 66,454 documents.
+
 ---
 
 ## 6. Diagnostics (dev only, scratch scripts, not yet reproducible commands)
+
+> Superseded on 2026-11-28 by repo commands (section 5.10): 6.1 by `free-ceiling`, 6.2 by
+> `fit-diag`, 6.3 Rocchio/CSLS by `query-baselines`, 7.14's depth figures by `fusion-dev`. Cite
+> section 5.10 and its JSON files; this section is kept as the historical record.
 
 These were run on CPU after phase 3, on the dev split, with selection on the same dev data. They
 are **optimistic** and are **not results of the method**. The scripts live outside the repo
@@ -922,6 +995,14 @@ reviewer will raise the same ones.
    (ensemble) grid points are below base. Phase 3b selects on the `select` half and reports on
    `report`; `wise` with lambda < 1 and the memory arms target the over-shooting directly.
 
+### 7.15 Power of the final test
+
+With the per-query std of the memory-vs-base difference on dev (5.9) and the test sizes (323 /
+300 / 648), the minimum detectable effect at 80% power, alpha 0.05, is 0.69 / 1.34 / 0.70 per
+dataset and 0.55 on the macro. Power on the macro is 33% / 52% / 71% / 86% for a true effect of
+0.3 / 0.4 / 0.5 / 0.6. The dev report-half effect was +0.60 after a 0.79 → 0.60 select-to-report
+shrinkage. Recompute with the LOO std (block A1) before pre-registering the test.
+
 ## 8. Related work map
 
 Titles, first authors and years were checked against the arXiv abstract pages (arXiv API, ids
@@ -989,6 +1070,26 @@ the abstract.
 | DenseQuest (Khramtsova et al., 2024, 2407.06685) | system for label-free retriever selection | verified |
 | Per-Query Gating of LLM Rerankers for Multi-Hop Retrieval (Bacellar, 2026, 2609.22880) | a learned per-query gate with a fallback, selection inside the training fold, pre-registered rule, harmful skips reported | verified; methodological model for per-query expert-vs-base gating and for reporting harmful cases |
 | BalanceRAG (Jia et al., 2026, 2605.20084) | joint risk-calibrated thresholds for cascades | verified; possible tool for calibrating the "fall back to base" threshold; relevance is indirect |
+
+### 8.10 Reranker feedback, query logs and residual adapters (checked 2026-11-28)
+Checked by a sub-agent on arXiv abstract and HTML pages; PDFs not opened. The two 2026 entries
+marked † must be re-read in the PDF before they are cited.
+
+| Work | What it does | Relation to the memory | Status |
+|---|---|---|---|
+| ReFIT (Reddy et al., 2305.11744) | at inference, distils the reranker's distribution over the top-K into the query vector (KL, ~100 steps) and retrieves again; ~17.5% overhead on GPU and 4.4% on CPU over reranking | the free vector (5.10) at query time; the memory is a ReFIT amortised over the log | full text, §4.2, Table 2 |
+| LADER (Jin, Shin, Lu, SIGIR 2023, 2304.04590) | adds λ·Σ softmaxed similarity of similar logged queries × 1(document clicked by them) to the dense score; TripClick; no training | the memory in document space, with clicks instead of a teacher (node A2) | full text, §2.2, Table 1 |
+| LADER, which queries gain (§3.3, Fig. 4) | larger gain for frequent queries (most important feature), for low entropy of neighbour-query similarities, for high entropy of document similarities; the abstract states the two entropy directions the other way round: cite §3.3 | predictions for A1's stratification and features for A2's gate | full text, §3.3 |
+| PEFA (Chang et al., WSDM 2024, 2312.02429) | kNN combined convexly with the embedding model; needs labelled query-passage pairs; the XS variant changes document vectors | related, uses labels | full text, Eq. 2, §2.2 |
+| CoRocchio (Zhuang, Li, Zuccon, SIGIR 2022, 2204.00718) | counterfactual Rocchio over click logs for dense query representations | memory with clicks | abstract |
+| DIFF (Tu et al., 2026, 2610.29464) | per-query vector feedback as directional evidence, posterior fusion, no retraining | low overlap | abstract |
+| TTT-Embed† (Chen and Wu, 2026, 2608.12569) | distils reranker rewards into an additive residual on a frozen embedder and index, no labels; global, task or per-query scope; unseen queries use the global or task residual | closest work: the memory is a TTT-Embed whose scope is a weighted log neighbourhood; A2 adds global and per-dataset residual controls | full text §2-3 (sub-agent) |
+| Q-REACT† (Li et al., 2026, 2609.27688) | amortises reranker feedback from a query collection into a shared low-rank map that produces query-dependent residuals; no labels; fixed index (visual document retrieval) | the parametric alternative; A3 includes it as a low-rank output adapter | full text §3 (sub-agent) |
+| TripClick (Rekabsaz et al., SIGIR 2021) | 1,523,878 documents; 692,699 queries (head > 44 occurrences, torso 6-44, tail < 6); terms: non-commercial research, no redistribution, no public sharing of models built from it without permission | the only real log with frequency strata found; its terms conflict with a public repository | full text, HF page |
+
+Consequence: distilling a reranker into label-free query residuals over a frozen index is not new
+(TTT-Embed, Q-REACT). What the memory can add is neighbourhood transfer from the log, compared
+directly with fixed-scope residuals and a parametric map in one harness at 33M within 2 GB.
 
 ### 8.9 Benchmarks and models (citations to add)
 BEIR, MTEB, bge-small-en-v1.5, gte-reranker-modernbert-base, granite-embedding-reranker-english-r2,
