@@ -227,6 +227,81 @@ o experimento só mede.
   SciFact o grupo `new` tem só de 34 a 40 perguntas por repetição, então o p-valor ali tem pouco
   poder. Cada repetição sorteia outro retrato: o desvio mistura a variação do treino com a do sorteio.
 
+## Um aluno melhor (fase 3b)
+
+```
+uv run python run.py fusion-dev
+uv run python run.py lora-3b                  # depois de run.py lora-k1
+uv run python run.py lora-3b --teachers gte   # depois de run.py lora-k1 --teachers gte
+```
+
+Por quê: a fase 3 passou no portão com um ganho pequeno, e três diagnósticos no dev (scripts fora
+do repo, seleção no próprio dev, não são resultados do método) apontam para o aluno e não para o
+índice:
+
+- O índice fixo de documentos não é o teto: um vetor de consulta livre por pergunta de dev,
+  ajustado ao professor sobre os 50 candidatos, chega a +3,1 / +2,2 / +8,5 pontos de nDCG@10
+  (NFCorpus / SciFact / FiQA).
+- O aluno fica aquém do que o próprio treino pede: a perda de destilação cai só 15% a 29% nas
+  perguntas de treino (12% a 20% no dev), enquanto os vetores livres a derrubam em mais de 90%.
+- Uma memória sem treino das perguntas de treino (o resíduo do vetor livre de cada uma, somado com
+  pesos sobre as vizinhas de cada pergunta de dev no espaço do modelo base) deu cerca de +0,75 /
+  +0,47 / +0,49 com k = 50 e lambda = 0,25, juntando as perguntas dos três datasets.
+
+Metades do dev: daqui em diante o dev de cada dataset é dividido em duas metades fixas
+(`dev_halves` em `moe_lora/data.py`: ids ordenados pelo sha1 de `"<dataset>:<id>"`, corte no
+meio). Toda escolha da fase 3b (grade, épocas, lambda, k) usa só a metade `select`; todo número
+reportado e todo p-valor usa só a metade `report`. A fase 3 (`lora-k1`) continua no dev inteiro.
+
+Braços do `lora-3b` (dados de treino, alvos, candidatos e cache estrito exatamente como na fase 3;
+só denso; sementes 1, 2 e 3 onde há treino):
+
+- `base`: o aluno sem treino, referência.
+- `k1`: os adaptadores da fase 3, lidos do disco (sha256 conferido como no `drift`).
+- `wise`: o delta do LoRA da fase 3 multiplicado por lambda em {0,5; 1,0; 1,5; 2,0} (interpolação de
+  pesos, do WiSE-FT). lambda = 1 é o `k1` e lambda = 0 é o base; o run grava a diferença máxima
+  dos embeddings nesses dois pontos como conferência.
+- `capacity`: LoRA novo com rank 16, alpha 32, em todas as camadas lineares do encoder BERT
+  (query, key, value, saída da atenção, intermediária e saída; o pooler fica de fora), sem dropout
+  no LoRA e com o backbone sem dropout durante o treino. Grade na semente 0: lr {1e-4, 3e-4, 1e-3}
+  x tau {0,05; 0,1} x n_neg {0, 256}, 8 épocas. Adaptadores em
+  `cache/adapters/3b_capacity_<professores>_seed<i>/`, com o sha256 no JSON.
+- `twostage`: regressão a alvos por pergunta, na linha do EmbedDistill. Primeiro um vetor livre
+  por pergunta de treino, ajustado ao professor sobre os candidatos (Adam 3e-3, 60 passos, tau
+  0,05, 256 negativos aleatórios, semente fixa); depois o LoRA da fase 3 (rank 8 em query e value)
+  treinado com perda média de 1 - cosseno entre o embedding do aluno e esse vetor, com o dropout
+  do backbone ligado como na fase 3. Grade lr
+  {1e-4, 3e-4, 1e-3}, 8 épocas. Adaptadores em `cache/adapters/3b_twostage_<professores>_seed<i>/`.
+- `memory`: memória não paramétrica das perguntas de treino dos três datasets (do kNN-LM e do
+  kNN-MT). Cada entrada guarda o embedding base da pergunta e o resíduo (vetor livre menos o
+  embedding dela no sistema ao qual a memória é somada). Uma pergunta de dev busca as k vizinhas
+  por cosseno no espaço base, pesa com softmax(sim / 0,05) e move seu embedding por lambda vezes a
+  soma ponderada dos resíduos, renormalizado. Duas variantes: sobre o `base` e sobre o melhor braço
+  treinado pela metade `select` (entre `k1`, `capacity` e `twostage`). Grade k {20, 50} x lambda
+  {0,25; 0,5}.
+
+Reporta, só na metade `report`: por braço, na escolha feita na `select`, nDCG@10 denso por
+dataset e a média dos três, média e desvio entre sementes; p-valor pareado (sinais aleatórios,
+por pergunta, média das sementes) contra o `base` e contra o `k1`. Grava também as grades e os
+números da `select` que guiaram cada escolha, as perdas, os segundos por braço, os módulos que
+o LoRA de capacidade pegou e quantos parâmetros treina, os picos de memória e `missing_pairs`.
+Sem portão: a fase só mede e escolhe o aluno da fase 4. Os p-valores são descritivos (36 deles,
+sem correção). O `k1` e tudo que parte dele (`wise`, `memory` sobre o `k1`) foi escolhido na
+fase 3 com o dev inteiro, que inclui a metade `report`: nessa metade ele sai favorecido, então a
+comparação mais limpa é contra o `base`. Mesmo essa favorece um pouco a memória e a grade de
+capacidade: a grade da memória, os ajustes dos vetores livres e o tau {0,05; 0,1} foram fixados
+depois de diagnósticos no dev inteiro. A metade `report` do SciFact tem só 50 perguntas. Grava `runs/lora_3b_<professores>.json`
+depois de cada braço treinado (o `base` e a memória entram na gravação final), no mesmo arquivo.
+
+Resultado: a preencher pelo run.
+
+Fusão dos candidatos: `run.py fusion-dev` documenta no dev, com evidência, a lista que os
+professores reordenam. Para o denso, o BM25, a fusão convexa denso+BM25 e a fusão convexa
+denso+esparso aprendido (peso escolhido no dev como nos baselines), grava em
+`runs/fusion_dev.json` o nDCG@10, a fração dos julgamentos relevantes (nota > 0) que entram no
+top-50 e o nDCG@10 de oráculo do top-50, que é o teto de um reordenador perfeito sobre aquela
+lista. Usa o dev inteiro: só documenta uma escolha já feita e não escolhe nada novo.
+
 ## Rodando no Kaggle
 
 As rodadas longas de GPU também rodam na GPU gratuita do Kaggle (T4), com o mesmo código e o mesmo
