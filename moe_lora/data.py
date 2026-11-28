@@ -62,7 +62,9 @@ def check_leakage(queries, qrels):
     """Raise if two of train/dev/test share a query id or a query text."""
     for a, b in PAIRS:
         shared = qrels[a].keys() & qrels[b].keys()
-        assert not shared, f"{a}/{b} share {len(shared)} query ids, e.g. {sorted(shared)[:3]}"
+        if shared:
+            raise ValueError(f"{a}/{b} share {len(shared)} query ids, e.g. {sorted(shared)[:3]}")
         texts = {_norm(queries[qid]) for qid in qrels[a]}
         dup = [qid for qid in qrels[b] if _norm(queries[qid]) in texts]
-        assert not dup, f"{len(dup)} {b} query texts appear in {a}, e.g. {dup[:3]}"
+        if dup:
+            raise ValueError(f"{len(dup)} {b} query texts appear in {a}, e.g. {dup[:3]}")

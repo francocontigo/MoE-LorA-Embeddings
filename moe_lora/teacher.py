@@ -15,6 +15,10 @@ from moe_lora.index import CACHE, bm25, convex, dense, dev_alpha
 
 CANDIDATES = 50
 CHUNK = 2048  # pairs scored between cache commits, so an interrupted labelling run resumes
+# Strict (cache-only) reads drop up to this share of missing pairs: candidate lists rebuilt on
+# another device can differ by a pair or two at the rank-50 boundary (2 of 275,000 FiQA train
+# pairs on CPU). More than that means the labels were not produced.
+MISSING_MAX = 0.001
 
 # Pinned hub revisions. max_length / batch / precision come from the throughput check on the
 # GTX 1650 under the 2 GB cap (see the teacher-dev report).
@@ -41,7 +45,8 @@ def candidates(d, name, qids, k=CANDIDATES):
     """Top-k documents of the dense+BM25 convex fusion for each query id, with alpha picked on
     the dev split exactly as the baselines pick it. qids may come from train or dev, never test.
     Returns (alpha, {qid: {doc_id: fusion score}})."""
-    assert not set(qids) & d["qrels"]["test"].keys(), "test queries cannot be candidates"
+    if set(qids) & d["qrels"]["test"].keys():
+        raise ValueError("test queries cannot be candidates")
     dev = list(d["qrels"]["dev"])
     extra = [q for q in dict.fromkeys(qids) if q not in d["qrels"]["dev"]]
     all_q = dev + extra  # one encoding pass; alpha only ever sees the dev part
@@ -57,13 +62,16 @@ def candidates(d, name, qids, k=CANDIDATES):
     return alpha, out
 
 
-def score_pairs(model, pairs, tag):
+def score_pairs(model, pairs, tag, strict=True):
     """Cross-encoder logits for (query, document) pairs, cached in a sqlite file under cache/
     named by model, revision, max length and precision, keyed by the pair texts. Only pairs not
-    in the cache touch the GPU. Returns (scores array, {"scored": n, "seconds": t, "new": m}),
-    where n and t are all pairs ever scored under this tag and the time that took (model loading
-    excluded), kept in the cache file so the throughput survives an interrupted run, and m is the
-    pairs scored in this call (0: everything came from the cache)."""
+    in the cache touch the GPU. Returns (scores array, {"scored": n, "seconds": t, "new": m,
+    "missing": x}), where n and t are all pairs ever scored under this tag on this GPU and the
+    time that took (model loading excluded), kept in the cache file so the throughput survives an
+    interrupted run, m is the pairs scored in this call (0: everything came from the cache) and x
+    the pairs left without a score. strict (the default): nothing is scored, a missing pair gets
+    NaN, and more than MISSING_MAX of them raises (the labels were never produced); only
+    label-train and teacher-dev pass strict=False."""
     cfg = TEACHERS[model]
     os.makedirs(CACHE, exist_ok=True)
     path = os.path.join(CACHE, f"teacher__{model.replace('/', '__')}__{cfg['revision'][:12]}__{cfg['max_length']}__{cfg['precision']}.sqlite")
@@ -73,6 +81,15 @@ def score_pairs(model, pairs, tag):
     keys = [hashlib.sha1(f"{q}\x00{p}".encode()).hexdigest() for q, p in pairs]
     known = dict(db.execute("SELECT k, v FROM s"))
     todo = sorted({k: i for i, k in enumerate(keys) if k not in known}.values(), key=lambda i: -len(pairs[i][1]))
+    if strict and todo:
+        missing = sum(k not in known for k in keys)
+        if missing > MISSING_MAX * len(keys):
+            raise RuntimeError(f"{tag} {model}: {missing} of {len(keys)} pairs are not in the teacher cache; "
+                               "produce the labels with `run.py label-train` (train) or `run.py teacher-dev` (dev) first")
+        todo = []
+    # throughput rows carry the GPU: a rate measured on one card says nothing about another
+    # (rows written before this tag change have no @ and are left out)
+    tag = f"{tag}@{torch.cuda.get_device_name() if torch.cuda.is_available() else 'cpu'}"
     if todo:
         from sentence_transformers import CrossEncoder
 
@@ -97,7 +114,8 @@ def score_pairs(model, pairs, tag):
         torch.cuda.empty_cache()
     n, seconds = db.execute("SELECT COALESCE(SUM(n), 0), COALESCE(SUM(seconds), 0.0) FROM t WHERE tag = ?", (tag,)).fetchone()
     db.close()
-    return np.array([known[k] for k in keys]), {"scored": n, "seconds": seconds, "new": len(todo)}
+    return (np.array([known.get(k, np.nan) for k in keys]),
+            {"scored": n, "seconds": seconds, "new": len(todo), "missing": sum(k not in known for k in keys)})
 
 
 def fp16_agreement(model, pairs):
@@ -121,15 +139,17 @@ def fp16_agreement(model, pairs):
             "spearman": float(spearmanr(v["fp32"][ok], v["fp16"][ok]).statistic) if ok.sum() > 2 else None}
 
 
-def teacher_run(model, d, cands, tag):
+def teacher_run(model, d, cands, tag, strict=True):
     """{qid: {doc_id: teacher score}} over the candidate lists; tag names the dataset in the
-    throughput log."""
+    throughput log. strict (see score_pairs): read from the cache only, and a missing pair is
+    left out of the run (a question with none left is absent)."""
     text = dict(zip(d["doc_ids"], d["docs"]))
     flat = [(q, doc) for q, docs in cands.items() for doc in docs]
-    scores, stats = score_pairs(model, [(d["queries"][q], text[doc]) for q, doc in flat], tag)
+    scores, stats = score_pairs(model, [(d["queries"][q], text[doc]) for q, doc in flat], tag, strict)
     run = {}
     for (q, doc), s in zip(flat, scores):
-        run.setdefault(q, {})[doc] = float(s)
+        if not np.isnan(s):  # NaN: not in the cache (strict); cached scores are always finite
+            run.setdefault(q, {})[doc] = float(s)
     return run, stats
 
 

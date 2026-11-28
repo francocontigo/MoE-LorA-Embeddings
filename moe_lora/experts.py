@@ -13,7 +13,7 @@ import torch.nn.functional as F
 from peft import LoraConfig
 
 from moe_lora.evaluate import DEVICE, ndcg10
-from moe_lora.index import (DENSE_BATCH, DENSE_MODEL, DENSE_QUERY_PROMPT, DENSE_REVISION, MAX_LENGTH, _cache_path, bm25,
+from moe_lora.index import (DENSE_BATCH, DENSE_MODEL, DENSE_QUERY_PROMPT, DENSE_REVISION, MAX_LENGTH, bm25, cache_path,
                             dev_alpha, search, to_run)
 from moe_lora.teacher import ENSEMBLE, candidates, ensemble, teacher_run, znorm
 
@@ -33,30 +33,35 @@ T = 1.0  # teacher temperature
 def prepare(d, name, qids, teachers, tag, keep=None):
     """One dataset ready for training on qids (labels: teacher z-scores over the fusion candidates,
     averaged over the teachers) and for the dev evaluation. tag names the dataset in the teacher
-    throughput log. Cached teacher scores are read; a missing one is scored on CUDA. Also the
-    judge pseudo-qrels of the dev questions (judge_qrels), from the teacher-dev scores.
+    throughput log. Teacher scores are read from the cache only, never scored here: a missing pair
+    is dropped from its candidate list (teacher.MISSING_MAX caps how many), counted in
+    missing_pairs. Also the judge pseudo-qrels of the dev questions (judge_qrels), from the
+    teacher-dev scores. Candidate lists may differ in length (padded to equal length, mask False
+    on the padding); a question left with fewer than 2 candidates is dropped.
     keep: a set of doc ids (corpus snapshot). Training then sees only those documents: candidate
-    lists are filtered to them (padded to equal length, mask False on the padding), a question left
-    with fewer than 2 candidates is dropped, and random negatives come from pool = their indices."""
+    lists are filtered to them and random negatives come from pool = their indices."""
     dev = list(d["qrels"]["dev"])
     alpha, cands = candidates(d, name, list(dict.fromkeys([*qids, *dev])))  # one encoding pass for both
     dev_cands, cands = {q: cands[q] for q in dev}, {q: cands[q] for q in qids}
-    with open("runs/teacher_dev.json") as f:  # other candidates would not be in the cache and get scored here
-        assert alpha == json.load(f)["alpha"][name], "fusion weight differs from the teacher-dev run"
+    with open("runs/teacher_dev.json") as f:  # other candidates would not be in the cache
+        if alpha != json.load(f)["alpha"][name]:
+            raise ValueError("fusion weight differs from the teacher-dev run")
     if keep is not None:
         # ponytail: the full-corpus fusion top-50 minus the documents outside the snapshot, not the
         # top-50 of a fusion over the snapshot alone (lists come out shorter, and the BM25 statistics
         # and fusion weight still saw the whole corpus); exact would rebuild both indexes per snapshot
         cands = {q: {doc: v for doc, v in c.items() if doc in keep} for q, c in cands.items()}
-        qids = [q for q in qids if len(cands[q]) >= 2]  # a single candidate has no ranking to learn
-        cands = {q: cands[q] for q in qids}
+    cands, runs, missing = scored_only(cands, [teacher_run(m, d, cands, tag)[0] for m in teachers])
+    qids = [q for q in qids if len(cands[q]) >= 2]  # a single candidate has no ranking to learn
     # z-normalized again after averaging: the mean of two z-scores has a smaller spread, and the
     # target must be as sharp for the ensemble as for one teacher
-    z = znorm(ensemble([teacher_run(m, d, cands, tag)[0] for m in teachers]))
-    dev_runs = {m: teacher_run(m, d, dev_cands, name)[0] for m in ENSEMBLE}  # the teacher-dev tag is the bare name
+    z = znorm(ensemble(runs))
+    # the teacher-dev tag is the bare name
+    dev_cands, dev_runs, dev_missing = scored_only(dev_cands, [teacher_run(m, d, dev_cands, name)[0] for m in ENSEMBLE])
+    dev_runs = dict(zip(ENSEMBLE, dev_runs))
     judge = {j: judge_qrels(znorm(ensemble([dev_runs[m] for m in ms]))) for j, ms in JUDGES.items()}
     pos = {doc: i for i, doc in enumerate(d["doc_ids"])}
-    docs = np.load(_cache_path(DENSE_MODEL, DENSE_REVISION, name, d["docs"], "npy"))  # written by candidates()
+    docs = np.load(cache_path(DENSE_MODEL, DENSE_REVISION, name, d["docs"], "npy"))  # written by candidates()
     dev_texts = [d["queries"][q] for q in dev]
     k = max(map(len, z.values()))
     pad = lambda q: k - len(z[q])  # padding repeats the first candidate: a negative drawn there is masked anyway
@@ -68,7 +73,16 @@ def prepare(d, name, qids, teachers, tag, keep=None):
             else torch.arange(len(pos), device=DEVICE),
             "docs": docs, "docs_t": torch.from_numpy(docs).to(DEVICE), "doc_ids": d["doc_ids"],
             "dev_qids": dev, "dev_texts": dev_texts, "dev_qrels": d["qrels"]["dev"], "dev_bm25": bm25(d["docs"], dev_texts),
-            "judge_qrels": judge}
+            "judge_qrels": judge, "missing_pairs": {"train": missing, "dev": dev_missing}}
+
+
+def scored_only(cands, runs):
+    """cands without the pairs some teacher run lacks (strict reads leave out pairs missing from
+    the cache), and the runs restricted to them in candidate order. Returns (cands, runs, number
+    of pairs dropped). With nothing missing, the same lists and order as the input."""
+    out = {q: {doc: v for doc, v in c.items() if all(doc in r.get(q, {}) for r in runs)} for q, c in cands.items()}
+    dropped = sum(map(len, cands.values())) - sum(map(len, out.values()))
+    return out, [{q: {doc: r[q][doc] for doc in c} for q, c in out.items()} for r in runs], dropped
 
 
 def judge_qrels(z):
@@ -83,7 +97,9 @@ def student(seed):
     numpy and torch first, so the seed also fixes the LoRA init, batch order and negatives."""
     from sentence_transformers import SentenceTransformer
 
-    gc.collect()  # the previous student sits in a reference cycle: free it before loading the next
+    # a previous student sits in a reference cycle, so only gc frees it, and only if the caller
+    # dropped its reference first (model = None before model = student(...))
+    gc.collect()
     torch.cuda.empty_cache()
     random.seed(seed)
     np.random.seed(seed)
@@ -118,6 +134,16 @@ def distill_loss(sim, teacher_z, T, tau, mask=None):
     return F.kl_div(log_q, p, reduction="batchmean")
 
 
+def batch_sim(q, docs_t, idx, neg=None):
+    """Similarities of the query embeddings q to their candidates docs_t[idx], followed by the
+    shared negatives neg (document indices) if given; a negative that is one of the query's own
+    candidates (padding included, which repeats the first one) gets -inf."""
+    sim = torch.einsum("bd,bkd->bk", q, docs_t[idx])
+    if neg is None:
+        return sim
+    return torch.cat([sim, (q @ docs_t[neg].T).masked_fill((idx[:, :, None] == neg).any(1), float("-inf"))], 1)
+
+
 def train(model, sets, lr, tau, n_neg, epochs):
     """AdamW on the LoRA weights; yields (epoch, mean loss) after each epoch. Batches hold one
     dataset each and the batch order of every epoch is shuffled. Seed through student()."""
@@ -135,16 +161,12 @@ def train(model, sets, lr, tau, n_neg, epochs):
                 g["lr"] = lr * min(1.0, step / warm)
             s = sets[name]
             q = embed(model, [s["texts"][i] for i in b.tolist()])
-            idx = s["idx"][b.to(DEVICE)]
-            sim = torch.einsum("bd,bkd->bk", q, s["docs_t"][idx])
-            if n_neg:
-                # ponytail: uniform random negatives, shared by the batch. A draw that is one of the
-                # query's own candidates is masked out; a relevant document outside the top-50 can
-                # still be drawn (about n_neg / corpus size per relevant document), mine harder
-                # negatives if that starts to hurt.
-                neg = s["pool"][torch.randint(len(s["pool"]), (n_neg,), device=DEVICE)]
-                neg_sim = (q @ s["docs_t"][neg].T).masked_fill((idx[:, :, None] == neg).any(1), float("-inf"))
-                sim = torch.cat([sim, neg_sim], 1)
+            # ponytail: uniform random negatives, shared by the batch. A draw that is one of the
+            # query's own candidates is masked out; a relevant document outside the top-50 can
+            # still be drawn (about n_neg / corpus size per relevant document), mine harder
+            # negatives if that starts to hurt.
+            neg = s["pool"][torch.randint(len(s["pool"]), (n_neg,), device=DEVICE)] if n_neg else None
+            sim = batch_sim(q, s["docs_t"], s["idx"][b.to(DEVICE)], neg)
             loss = distill_loss(sim, s["z"][b.to(DEVICE)], T, tau, s["mask"][b.to(DEVICE)])
             opt.zero_grad()
             loss.backward()

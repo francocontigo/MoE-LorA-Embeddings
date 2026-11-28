@@ -1,5 +1,7 @@
 import argparse
+import hashlib
 import json
+import math
 import os
 import subprocess
 import time
@@ -49,9 +51,8 @@ def baselines():
         t0 = time.time()
         n_dev = len(dev)
 
-        def score(res, qrels, part):
-            ids, res = (qids[:n_dev], res[:n_dev]) if part == "dev" else (qids[n_dev:], res[n_dev:])
-            return ndcg10(qrels, to_run(ids, d["doc_ids"], res))
+        def score(res, qrels):  # the test part of the run
+            return ndcg10(qrels, to_run(qids[n_dev:], d["doc_ids"], res[n_dev:]))
 
         runs = dict(results)
         for other in ["bm25", "sparse"]:
@@ -61,7 +62,7 @@ def baselines():
             out["ndcg10_dev_at_alpha"].setdefault(f"dense+{other}_convex", {})[name] = 100 * dev_score
             runs[f"dense+{other}_convex"] = convex(results["dense"], results[other], alpha)
         for system, res in runs.items():
-            mean, per_query = score(res, test, "test")
+            mean, per_query = score(res, test)
             out["ndcg10_test"].setdefault(system, {})[name] = 100 * mean
             out["per_query_test"].setdefault(system, {})[name] = per_query
         seconds["fusion_and_eval"] = time.time() - t0
@@ -69,9 +70,8 @@ def baselines():
         print(name, {k: round(v, 1) for k, v in seconds.items()}, flush=True)
 
     out.update(peak_memory())
-    git = lambda *a: subprocess.run(["git", *a], capture_output=True, text=True).stdout.strip()
-    out["git_commit"] = git("rev-parse", "HEAD")
-    out["git_dirty"] = bool(git("status", "--porcelain", "-uall", "--", ".", ":!runs"))  # runs/ is output
+    out["git_commit"] = _git("rev-parse", "HEAD")
+    out["git_dirty"] = bool(_git("status", "--porcelain", "-uall", "--", ".", ":!runs"))  # runs/ is output
     out["versions"] = {lib: version(lib) for lib in LIBS}
     from moe_lora.data import REVISIONS
     from moe_lora.index import DENSE_BATCH, DENSE_MODEL, DENSE_REVISION, MAX_LENGTH, SPARSE_BATCH, SPARSE_MODEL, SPARSE_REVISION
@@ -148,7 +148,7 @@ def teacher_dev():
         info = {**cfg, "pairs_per_second": {}, "scored_pairs": {}, "gpu_seconds": {}}
         for name in cfg.get("datasets", DATASETS):
             d, cands = data[name]
-            runs.setdefault(model, {})[name], stats = teacher_run(model, d, cands, name)
+            runs.setdefault(model, {})[name], stats = teacher_run(model, d, cands, name, strict=False)
             record(model, name, runs[model][name])
             info["scored_pairs"][name], info["gpu_seconds"][name] = stats["scored"], stats["seconds"]
             info["pairs_per_second"][name] = stats["scored"] / stats["seconds"] if stats["scored"] else None
@@ -225,20 +225,21 @@ def label_train():
     # come from the same fusion the teachers were measured on
     peak_memory()
     with open("runs/teacher_dev.json") as f:
-        assert out["alpha"] == json.load(f)["alpha"], "fusion weight differs from the teacher-dev run"
+        if out["alpha"] != json.load(f)["alpha"]:
+            raise ValueError("fusion weight differs from the teacher-dev run")
 
     for model in ENSEMBLE:  # one teacher at a time on the GPU
         torch.cuda.reset_peak_memory_stats()
-        info = {**TEACHERS[model], "pairs_per_second": {}, "scored_pairs": {}, "gpu_seconds": {}, "new_pairs": {}}
+        info = out["teachers"][model] = {**TEACHERS[model], "pairs_per_second": {}, "scored_pairs": {}, "gpu_seconds": {}, "new_pairs": {}}
         for name, (d, cands) in data.items():
-            _, stats = teacher_run(model, d, cands, f"{name}-train")  # dev used the bare name
+            _, stats = teacher_run(model, d, cands, f"{name}-train", strict=False)  # dev used the bare name
             info["scored_pairs"][name], info["gpu_seconds"][name], info["new_pairs"][name] = stats["scored"], stats["seconds"], stats["new"]
             info["pairs_per_second"][name] = stats["scored"] / stats["seconds"] if stats["scored"] else None
             print(model, name, stats, flush=True)
+            _save(out, "runs/label_train.json")
         info.update(peak_memory())  # VRAM peak is this teacher's; RAM peak is process-wide so far
         if not sum(info["new_pairs"].values()):  # all from cache: nothing ran, the number is only the context headroom
             info["peak_vram_gb"] = None
-        out["teachers"][model] = info
 
     out.update(peak_memory())
     out["versions"] = {lib: version(lib) for lib in LIBS}
@@ -276,13 +277,15 @@ def lora_k1(teachers):
            "std": "sample std over seeds (n-1)", "p_value": "paired sign-flip test, 10000 permutations, seed 0, "
            "seed-averaged per-query dense dev nDCG@10 vs base dense"},
            "grid_space": GRID, "epochs_stage_a": EPOCHS, "seeds_stage_b": K1_SEEDS, "gate_rule": K1_GATE,
-           "alpha_candidates": {}, "queries_train": {}, "seconds": {}}
+           "alpha_candidates": {}, "queries_train": {}, "missing_pairs": {}, "seconds": {}}
+    path = f"runs/lora_k1_{teachers}.json"
     sets = {}
     for name in DATASETS:
         d = load(name)
         check_leakage(d["queries"], d["qrels"])
         sets[name] = prepare(d, name, list(d["qrels"]["train"]), members, f"{name}-train")  # dev used the bare name
         out["alpha_candidates"][name], out["queries_train"][name] = sets[name]["alpha"], len(sets[name]["texts"])
+        out["missing_pairs"][name] = sets[name]["missing_pairs"]
         print(name, "ready", flush=True)
     del d
     peak_memory()  # fail before the training hours if building the candidates went past the RAM limit
@@ -295,6 +298,7 @@ def lora_k1(teachers):
     t0 = time.time()
     out["grid"] = []
     for cfg in GRID:
+        model = None  # lets student() free the previous one
         model = student(0)
         hist = [{"epoch": e, "loss": loss, **strip(dev_eval(model, sets, hybrid=False))} for e, loss in train(model, sets, epochs=EPOCHS, **cfg)]
         out["grid"].append({**cfg, "epochs": hist})
@@ -310,14 +314,18 @@ def lora_k1(teachers):
     for j, r in out["label_free"].items():
         print("judge", j, {k: r[k] for k in ["kendall_tau", "spearman_rho", "regret", "trained_on", "independent"]},
               "pick", r["pick"], flush=True)
+    _save(out, path)  # stage A on disk before stage B
 
     t0 = time.time()
     runs = []
     for seed in K1_SEEDS:
+        model = None  # lets student() free the previous one
         model = student(seed)
         losses = [loss for _, loss in train(model, sets, epochs=out["pick"]["epochs"], **cfg)]
         runs.append({"seed": seed, "loss": losses, **dev_eval(model, sets)})
-        model.transformers_model.save_pretrained(f"cache/adapters/k1_{teachers}_seed{seed}")  # PEFT adapter only
+        adapter = f"cache/adapters/k1_{teachers}_seed{seed}"
+        model.transformers_model.save_pretrained(adapter)  # PEFT adapter only
+        runs[-1]["adapter_sha256"] = _sha256(f"{adapter}/adapter_model.safetensors")  # checked by drift
         print("seed", seed, {k: runs[-1][k] for k in ["dense", "hybrid"]}, flush=True)
     out["seconds"]["stage_b"] = time.time() - t0
     out["stage_b"] = [strip(r) for r in runs]
@@ -336,10 +344,8 @@ def lora_k1(teachers):
     out["gate"] = {"datasets_above_base": above, "macro_k1": macro, "macro_base": base["macro_dense"],
                    "pass": len(above) >= 2 and macro > base["macro_dense"]}
     out["seconds"]["total"] = time.time() - start
-    out.update(peak_memory(check=False))
     out["versions"] = {lib: version(lib) for lib in LIBS}
-    with open(f"runs/lora_k1_{teachers}.json", "w") as f:
-        json.dump(out, f, indent=1)
+    _save(out, path)
     peak_memory()  # the RAM limit still fails the run, after the results are on disk
 
     print(f"\n{'dev nDCG@10':<28}" + "".join(f"{n:>10}" for n in DATASETS) + f"{'macro':>10}")
@@ -387,12 +393,21 @@ def drift(teachers):
     if not os.path.exists(path):
         raise SystemExit(f"{path} missing: run `run.py lora-k1 --teachers {teachers}` first (drift reuses its pick)")
     with open(path) as f:
-        pick = json.load(f)["pick"]
-    pick = {k: pick[k] for k in ["lr", "tau", "n_neg", "epochs"]}
+        k1 = json.load(f)
+    pick = {k: k1["pick"][k] for k in ["lr", "tau", "n_neg", "epochs"]}
     adapters = {seed: f"cache/adapters/k1_{teachers}_seed{seed}" for seed in K1_SEEDS}
     missing = [p for p in adapters.values() if not os.path.isdir(p)]
     if missing:  # checked before the training hours
         raise SystemExit(f"phase 3 adapters missing: {missing}; run `run.py lora-k1 --teachers {teachers}` first")
+    if "stage_b" not in k1:  # a partial save of a lora-k1 run that died: the adapters on disk are not its own
+        raise SystemExit(f"{path} is a partial lora-k1 run (no stage_b); rerun `run.py lora-k1 --teachers {teachers}`")
+    expected = {r["seed"]: r.get("adapter_sha256") for r in k1["stage_b"]}
+    hashes = {seed: _sha256(f"{p}/adapter_model.safetensors") for seed, p in adapters.items()}
+    for seed, h in hashes.items():
+        if expected.get(seed) is None:  # lora_k1 JSONs written before the hashes were recorded
+            print(f"warning: {path} has no adapter hash for seed {seed}; {adapters[seed]} unchecked, sha256 {h} recorded", flush=True)
+        elif expected[seed] != h:
+            raise SystemExit(f"{adapters[seed]} has sha256 {h}, {path} recorded {expected[seed]}: not the adapter that run saved")
 
     members = K1_TEACHERS[teachers] or ENSEMBLE
     start = time.time()
@@ -404,7 +419,8 @@ def drift(teachers):
                         "corpus, dev only", "groups": "dev qrels restricted to old (snapshot) or new documents, queries "
                         "with a relevant document left", "std": "sample std over seeds (n-1)", "p_value": "paired sign-flip "
                         "test, 10000 permutations, seed 0, per-query new-group nDCG@10, snapshot adapter vs base, per seed"},
-           "train": {}, "loss": {}, "ndcg10_dev": {}, "p_value_new": {}}
+           "adapter_sha256": hashes, "train": {}, "loss": {}, "ndcg10_dev": {}, "p_value_new": {}}
+    out_path = f"runs/drift_{teachers}.json"
     data = {}
     for name in DATASETS:
         data[name] = load(name)
@@ -425,7 +441,8 @@ def drift(teachers):
             sets[name] = s = prepare(d, name, qids, members, f"{name}-train", keep=keep)
             groups[name] = {"old": restrict(d["qrels"]["dev"], keep), "new": restrict(d["qrels"]["dev"], set(ids) - keep)}
             out["train"].setdefault(name, []).append({"seed": seed, "questions": len(s["texts"]), "dropped": len(qids) - len(s["texts"]),
-                                                      "mean_list_length": s["mask"].sum(1).float().mean().item()})
+                                                      "mean_list_length": s["mask"].sum(1).float().mean().item(),
+                                                      "missing_pairs": s["missing_pairs"]})
             print(seed, name, out["train"][name][-1], flush=True)
         peak_memory()
 
@@ -454,16 +471,15 @@ def drift(teachers):
                 [per_query[name, "new", "snapshot"][q] for q in new], [per_query[name, "new", "base"][q] for q in new]))
         print("seed", seed, {n: {g: {k: round(v["seeds"][-1], 2) for k, v in r.items() if k != "queries"} for g, r in by.items()}
                              for n, by in out["ndcg10_dev"].items()}, flush=True)
+        _save(out, out_path)  # the seeds done so far
 
     for by in out["ndcg10_dev"].values():
         for row in by.values():
             for system in runs:
                 row[system].update(mean=mean(row[system]["seeds"]), std=stdev(row[system]["seeds"]))
     out["seconds"] = time.time() - start
-    out.update(peak_memory(check=False))
     out["versions"] = {lib: version(lib) for lib in LIBS}
-    with open(f"runs/drift_{teachers}.json", "w") as f:
-        json.dump(out, f, indent=1)
+    _save(out, out_path)
     peak_memory()  # the RAM limit still fails the run, after the results are on disk
 
     print(f"\n{'dev nDCG@10 (full-corpus dense)':<34}{'queries':>16}" + "".join(f"{'seed ' + str(s):>9}" for s in K1_SEEDS) + f"{'mean':>9}{'std':>7}")
@@ -488,12 +504,13 @@ def label_free(points, members):
 
     real = [p["macro_dense"] for p in points]
     best = max(real)
+    num = lambda r: None if math.isnan(r.statistic) else float(r.statistic)  # NaN (constant input) is not valid JSON
     out = {}
     for j, ms in JUDGES.items():
         est = [p["macro_judge"][j] for p in points]
         pick = max(points, key=lambda p: p["macro_judge"][j])
-        out[j] = {"kendall_tau": float(kendalltau(est, real).statistic), "spearman_rho": float(spearmanr(est, real).statistic),
-                  "kendall_tau_per_dataset": {n: float(kendalltau([p["judge"][j][n] for p in points], [p["dense"][n] for p in points]).statistic)
+        out[j] = {"kendall_tau": num(kendalltau(est, real)), "spearman_rho": num(spearmanr(est, real)),
+                  "kendall_tau_per_dataset": {n: num(kendalltau([p["judge"][j][n] for p in points], [p["dense"][n] for p in points]))
                                               for n in points[0]["dense"]},
                   "pick": {k: pick[k] for k in ["lr", "tau", "n_neg", "epoch", "macro_dense"]}, "regret": best - pick["macro_dense"],
                   "trained_on": set(ms) <= set(members), "independent": not set(ms) & set(members)}
@@ -502,6 +519,20 @@ def label_free(points, members):
 
 def _git(*args):
     return subprocess.run(["git", *args], capture_output=True, text=True).stdout.strip()
+
+
+def _save(out, path):
+    """Write out as it stands (overwriting path), with the memory peaks so far: a run that dies
+    later still leaves its finished parts on disk."""
+    out.update(peak_memory(check=False))
+    with open(path + ".tmp", "w") as f:
+        json.dump(out, f, indent=1)
+    os.replace(path + ".tmp", path)  # a kill mid-write leaves the previous file, not a truncated one
+
+
+def _sha256(path):
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
 
 
 if __name__ == "__main__":

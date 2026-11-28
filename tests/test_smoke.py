@@ -1,4 +1,6 @@
+import hashlib
 import math
+import sqlite3
 
 import pytest
 import torch
@@ -93,11 +95,11 @@ def test_check_leakage():
     queries = {"1": "a", "2": "b", "3": "c", "4": "B ", "5": " A"}
     qrels = {"train": {"1": {}}, "dev": {"2": {}}, "test": {"3": {}}}
     check_leakage(queries, qrels)
-    with pytest.raises(AssertionError, match="share"):
+    with pytest.raises(ValueError, match="share"):
         check_leakage(queries, {**qrels, "dev": {"3": {}}})
-    with pytest.raises(AssertionError, match="test query texts appear in dev"):
+    with pytest.raises(ValueError, match="test query texts appear in dev"):
         check_leakage(queries, {**qrels, "test": {"4": {}}})
-    with pytest.raises(AssertionError, match="dev query texts appear in train"):
+    with pytest.raises(ValueError, match="dev query texts appear in train"):
         check_leakage(queries, {**qrels, "dev": {"5": {}}})
 
 
@@ -138,6 +140,60 @@ def test_distill_loss_padding():
     assert torch.isfinite(padded.grad).all() and (padded.grad[0, 2:4] == 0).all()
     # an all-True mask changes nothing
     assert distill_loss(sim, z, 1.0, 0.5, torch.ones(1, 2, dtype=torch.bool)).item() == ref.item()
+
+
+def test_negative_masking():
+    from moe_lora.experts import batch_sim, distill_loss
+
+    docs_t = torch.nn.functional.normalize(torch.randn(5, 4), dim=-1)
+    q = torch.nn.functional.normalize(torch.randn(1, 4), dim=-1).requires_grad_()
+    idx = torch.tensor([[2, 1, 2]])  # two candidates, the padded slot repeats the first
+    mask = torch.tensor([[True, True, False]])
+    sim = batch_sim(q, docs_t, idx, torch.tensor([1, 3, 2]))  # negatives: two own candidates and doc 3
+    assert sim.shape == (1, 6) and torch.isinf(sim[0, [3, 5]]).all() and torch.isfinite(sim[0, [0, 1, 2, 4]]).all()
+    assert torch.equal(batch_sim(q, docs_t, idx), sim[:, :3])  # no negatives: candidates only
+    sim.retain_grad()
+    distill_loss(sim, torch.tensor([[1.0, -1.0, 7.0]]), 1.0, 0.05, mask).backward()
+    assert sim.grad[0, 2] == 0 and (sim.grad[0, [3, 5]] == 0).all()  # padding and masked negatives get no gradient
+    assert sim.grad[0, 4] > 0 and torch.isfinite(q.grad).all()
+
+
+def test_strict_cache(tmp_path, monkeypatch):
+    from moe_lora import teacher
+    from moe_lora.experts import scored_only
+
+    monkeypatch.setattr(teacher, "CACHE", str(tmp_path))
+    model = teacher.ENSEMBLE[0]
+    d = {"doc_ids": [f"d{i}" for i in range(50)], "docs": [f"doc {i}" for i in range(50)], "queries": {f"q{i}": f"query {i}" for i in range(20)}}
+    cands = {q: {doc: 0.0 for doc in d["doc_ids"]} for q in d["queries"]}  # 1000 pairs
+    teacher.score_pairs(model, [], "t")  # creates the cache file and tables
+    (path,) = tmp_path.glob("teacher__*.sqlite")
+    db = sqlite3.connect(path)
+    key = lambda q, doc: hashlib.sha1(f"{d['queries'][q]}\x00doc {doc[1:]}".encode()).hexdigest()
+    db.executemany("INSERT INTO s VALUES (?, ?)", [(key(q, doc), float(i)) for q in cands for i, doc in enumerate(cands[q]) if (q, doc) != ("q0", "d3")])
+    db.commit()
+    run, stats = teacher.teacher_run(model, d, cands, "t")  # 1 missing of 1000: dropped, nothing scored
+    assert stats["missing"] == 1 and stats["new"] == 0 and "d3" not in run["q0"] and len(run["q1"]) == 50
+    db.execute("DELETE FROM s WHERE k = ?", (key("q5", "d0"),))
+    db.commit()
+    db.close()
+    with pytest.raises(RuntimeError, match="2 of 1000 pairs"):  # past MISSING_MAX: the labels were never produced
+        teacher.teacher_run(model, d, cands, "t")
+    # two teachers missing different pairs: both pairs leave the lists, order kept
+    c = {"q1": {"a": 3.0, "b": 2.0, "c": 1.0}, "q2": {"a": 1.0, "b": 0.5}}
+    r1, r2 = {"q1": {"a": 1.0, "c": 3.0}, "q2": {"a": 4.0, "b": 5.0}}, {"q1": {"a": 6.0, "b": 7.0, "c": 8.0}, "q2": {"b": 9.0}}
+    out, runs, dropped = scored_only(c, [r1, r2])
+    assert out == {"q1": {"a": 3.0, "c": 1.0}, "q2": {"b": 0.5}} and dropped == 2
+    assert runs == [{"q1": {"a": 1.0, "c": 3.0}, "q2": {"b": 5.0}}, {"q1": {"a": 6.0, "c": 8.0}, "q2": {"b": 9.0}}]
+    full = {"q1": {"c": 1.0, "a": 2.0, "b": 3.0}, "q2": {"b": 1.0, "a": 2.0}}  # nothing missing: same lists, the candidates' order
+    out, runs, dropped = scored_only(c, [full, full])
+    assert out == c and list(out["q1"]) == ["a", "b", "c"] and list(runs[0]["q1"]) == ["a", "b", "c"] and dropped == 0
+
+
+def test_peak_memory_keys():
+    m = peak_memory(check=False)
+    assert set(m) == {"peak_vram_gb", "peak_ram_gb", "device_used_gb", "reserved_now_gb"} and 0 < m["peak_ram_gb"] < 100
+    assert (m["device_used_gb"] is None) == (not torch.cuda.is_available())
 
 
 def test_restrict():

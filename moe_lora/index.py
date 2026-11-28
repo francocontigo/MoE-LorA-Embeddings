@@ -48,7 +48,7 @@ def dense(docs, queries, cache_name, k=TOP_K):
 
     model = SentenceTransformer(DENSE_MODEL, revision=DENSE_REVISION, device=DEVICE)
     model.max_seq_length = MAX_LENGTH
-    path = _cache_path(DENSE_MODEL, DENSE_REVISION, cache_name, docs, "npy")
+    path = cache_path(DENSE_MODEL, DENSE_REVISION, cache_name, docs, "npy")
     if os.path.exists(path):
         d = np.load(path)
     else:
@@ -74,7 +74,7 @@ def learned_sparse(docs, queries, cache_name, k=TOP_K):
 
     model = SparseEncoder(SPARSE_MODEL, revision=SPARSE_REVISION, device=DEVICE)
     model.max_seq_length = MAX_LENGTH
-    path = _cache_path(SPARSE_MODEL, SPARSE_REVISION, cache_name, docs, "npz")
+    path = cache_path(SPARSE_MODEL, SPARSE_REVISION, cache_name, docs, "npz")
     if os.path.exists(path):
         d = sp.load_npz(path)
     else:
@@ -145,7 +145,7 @@ def _to_scipy(t):
     return sp.csr_matrix((t.values().numpy(), (rows, cols)), shape=tuple(t.shape))
 
 
-def _cache_path(model, revision, cache_name, docs, ext):
+def cache_path(model, revision, cache_name, docs, ext):
     """The key covers everything that changes the vectors: model revision, max length, and the
     document texts in order (so a reordered or edited corpus cannot load a stale file)."""
     os.makedirs(CACHE, exist_ok=True)
