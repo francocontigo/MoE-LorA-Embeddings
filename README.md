@@ -388,6 +388,38 @@ da fase 3 batem com os locais.
   `capacity` (48,59 na `select`, contra 48,56 do `wise`, praticamente empatados). A decisão final
   espera a rodada com o conjunto gte + granite, que é o professor registrado.
 
+Resultado com o conjunto gte + granite, o professor registrado (`runs/lora_3b_ensemble.json`,
+commit `de17234`, T4 do Kaggle, 43 minutos, pico de 1,61 GB de VRAM e 3,55 GB de RAM, nenhum par
+faltando; mesma metade `report`):
+
+| Braço | NFCorpus | SciFact | FiQA | Média | Diferença na média | p contra o base |
+|---|---|---|---|---|---|---|
+| base | 33,48 | 78,12 | 41,27 | 50,96 |  |  |
+| k1 (fase 3) | 33,43 ± 0,37 | 78,52 ± 0,54 | 40,79 ± 0,21 | 50,91 | -0,04 | 0,923 / 0,828 / 0,581 |
+| wise | 33,97 ± 0,04 | 77,84 ± 1,28 | 42,08 ± 0,31 | 51,29 | +0,34 | 0,195 / 0,835 / 0,209 |
+| capacity | 34,81 ± 0,52 | 76,01 ± 0,30 | 39,99 ± 0,81 | 50,27 | -0,69 | 0,040 / 0,330 / 0,139 |
+| twostage | 32,43 ± 0,06 | 79,04 ± 0,02 | 39,99 ± 0,08 | 50,49 | -0,47 | 0,089 / 0,707 / 0,106 |
+| memória sobre o base | 34,40 | 78,75 | 41,53 | 51,56 | +0,60 | 0,005 / 0,624 / 0,448 |
+| memória sobre o k1 | 34,25 ± 0,18 | 79,50 ± 1,63 | 41,29 ± 0,40 | 51,68 | +0,72 | 0,137 / 0,484 / 0,974 |
+
+Escolhas na `select`: `wise` com lambda 0,5; `capacity` com lr 1e-3, tau 0,05, sem negativos e 1
+época; `twostage` com lr 3e-4 e 2 épocas; memória sobre o base com k = 20 e lambda 0,25; memória
+sobre o `k1` (o melhor braço treinado na `select`) com k = 50 e lambda 0,25.
+
+O que as duas rodadas dizem juntas:
+
+- O `k1` da fase 3 não ganha do base na metade `report` (+0,06 com o gte, -0,04 com o conjunto).
+  O ganho de +0,46 / +0,49 que a fase 3 mediu no dev inteiro vinha da escolha feita nesse mesmo
+  dev.
+- Os braços treinados são instáveis entre professores: o `capacity` vai de +0,61 (gte) a -0,69
+  (conjunto), e o `wise` de +0,85 a +0,34.
+- A memória de perguntas passadas é o único ganho que se repete: +0,69 e +0,60 sobre o base, e o
+  melhor sistema nas duas rodadas é a memória somada a um adaptador (+1,16 e +0,72). Só o ganho no
+  NFCorpus é significativo.
+- Pela regra da fase, o aluno da fase 4 com o professor registrado é a memória sobre o `k1`
+  (48,43 na `select`). O que cabe à fase 4, dado que o LoRA sozinho não se sustenta, está em
+  discussão.
+
 Fusão dos candidatos: `run.py fusion-dev` documenta no dev, com evidência, a lista que os
 professores reordenam. Para o denso, o BM25, a fusão convexa denso+BM25 e a fusão convexa
 denso+esparso aprendido (peso escolhido no dev como nos baselines), grava em
