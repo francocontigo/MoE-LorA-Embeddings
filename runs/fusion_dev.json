@@ -1,0 +1,110 @@
+{
+ "git_commit": "fb3b978c2efeac2c85a5b8dfff758e60c415eee1",
+ "git_dirty": false,
+ "candidates": 50,
+ "recall": "micro: relevant (grade > 0) judgments in the top-k over all relevant judgments",
+ "alpha": {
+  "dense+bm25_convex": {
+   "nfcorpus": 0.5,
+   "scifact": 0.7,
+   "fiqa": 0.8
+  },
+  "dense+sparse_convex": {
+   "nfcorpus": 0.4,
+   "scifact": 1.0,
+   "fiqa": 0.7
+  }
+ },
+ "queries_dev": {
+  "nfcorpus": 323,
+  "scifact": 100,
+  "fiqa": 500
+ },
+ "ndcg10_dev": {
+  "dense": {
+   "nfcorpus": 32.557374990315324,
+   "scifact": 73.77514007433416,
+   "fiqa": 40.941721336053014
+  },
+  "bm25": {
+   "nfcorpus": 28.574266436616835,
+   "scifact": 70.00919165683958,
+   "fiqa": 25.92077237232434
+  },
+  "dense+bm25_convex": {
+   "nfcorpus": 33.95629745344307,
+   "scifact": 74.33188499855623,
+   "fiqa": 42.21886871662374
+  },
+  "dense+sparse_convex": {
+   "nfcorpus": 34.30811588054359,
+   "scifact": 73.77514007433416,
+   "fiqa": 42.781279211810016
+  }
+ },
+ "recall_dev": {
+  "dense": {
+   "nfcorpus": 16.646159254702056,
+   "scifact": 95.72649572649573,
+   "fiqa": 62.52019386106623
+  },
+  "bm25": {
+   "nfcorpus": 13.798558621901917,
+   "scifact": 93.16239316239316,
+   "fiqa": 43.29563812600969
+  },
+  "dense+bm25_convex": {
+   "nfcorpus": 17.103181578484794,
+   "scifact": 99.14529914529915,
+   "fiqa": 63.408723747980616
+  },
+  "dense+sparse_convex": {
+   "nfcorpus": 17.26138161364036,
+   "scifact": 95.72649572649573,
+   "fiqa": 64.62035541195476
+  }
+ },
+ "oracle_ndcg10_dev": {
+  "dense": {
+   "nfcorpus": 58.04730161827606,
+   "scifact": 95.0,
+   "fiqa": 68.66474694155028
+  },
+  "bm25": {
+   "nfcorpus": 48.463826502002696,
+   "scifact": 92.83187246372889,
+   "fiqa": 51.71886808274822
+  },
+  "dense+bm25_convex": {
+   "nfcorpus": 58.599826730778545,
+   "scifact": 99.0,
+   "fiqa": 69.85316133507503
+  },
+  "dense+sparse_convex": {
+   "nfcorpus": 58.429504725943445,
+   "scifact": 95.0,
+   "fiqa": 70.30950171393914
+  }
+ },
+ "seconds": {
+  "nfcorpus": 26.754719734191895,
+  "scifact": 10.79109811782837,
+  "fiqa": 36.55526685714722
+ },
+ "peak_vram_gb": 1.23046875,
+ "peak_ram_gb": 2.165630340576172,
+ "device_used_gb": 1.08099365234375,
+ "reserved_now_gb": 0.28515625,
+ "versions": {
+  "torch": "2.15.0+cu132",
+  "sentence-transformers": "6.3.0",
+  "transformers": "5.24.1",
+  "bm25s": "0.3.17",
+  "PyStemmer": "3.1.0",
+  "datasets": "5.2.0",
+  "pytrec-eval-terrier": "0.5.11",
+  "numpy": "2.5.5",
+  "scipy": "1.18.1",
+  "peft": "0.22.0"
+ }
+}

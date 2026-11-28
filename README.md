@@ -302,6 +302,19 @@ denso+esparso aprendido (peso escolhido no dev como nos baselines), grava em
 top-50 e o nDCG@10 de oráculo do top-50, que é o teto de um reordenador perfeito sobre aquela
 lista. Usa o dev inteiro: só documenta uma escolha já feita e não escolhe nada novo.
 
+| Lista (dev) | Recall@50 NFCorpus / SciFact / FiQA | Teto de oráculo do top-50 | Média do teto |
+|---|---|---|---|
+| denso | 16,65 / 95,73 / 62,52 | 58,05 / 95,00 / 68,66 | 73,90 |
+| BM25 | 13,80 / 93,16 / 43,30 | 48,46 / 92,83 / 51,72 | 64,34 |
+| denso + BM25 (a usada) | 17,10 / 99,15 / 63,41 | 58,60 / 99,00 / 69,85 | 75,82 |
+| denso + esparso aprendido | 17,26 / 95,73 / 64,62 | 58,43 / 95,00 / 70,31 | 74,58 |
+
+A fusão com BM25 tem o maior teto na média dos três datasets. A diferença vem do SciFact, onde o
+peso escolhido no dev para a fusão com o esparso aprendido é 1,0 (só denso) e 3,4% dos julgamentos
+relevantes ficam fora do top-50; no NFCorpus e no FiQA a fusão com o esparso fica a menos de 0,5
+ponto. A escolha da fusão com BM25 foi feita antes desta medida; a medida mostra que ela se
+sustenta no dev.
+
 ## Rodando no Kaggle
 
 As rodadas longas de GPU também rodam na GPU gratuita do Kaggle (T4), com o mesmo código e o mesmo
