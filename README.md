@@ -71,7 +71,8 @@ Resultado (`runs/teacher_dev.json`, nDCG@10 no dev, top-50, 512 tokens):
 Portão: 1 ponto ou mais acima do melhor híbrido base em pelo menos 2 dos 3 datasets.
 
 - Professor escolhido: o conjunto gte + granite (média das notas z-normalizadas por pergunta), o
-  único que passa do híbrido base nos três datasets.
+  único que fica 1 ponto ou mais acima do melhor híbrido base nos três datasets (o granite também
+  passa do híbrido nos três, mas no NFCorpus por só 0,3 ponto).
 - O MiniLM fica abaixo do próprio aluno e não serve como professor.
 - O bge-reranker-v2-m3 só cabe em fp16 e roda a 1,2 par/s na GTX 1650 (cerca de 100 horas para
   rotular o treino). Ficou só como referência em dois datasets, onde não supera os de 150M.
@@ -191,6 +192,34 @@ pico, porque a medida no Linux estava errada nessa versão do código):
   (granite, independente) e 0,67 (conjunto). Escolher pelo juiz em vez dos rótulos custa 0,22, 0,60
   e 0,22 ponto de nDCG médio, de um ganho de 0,83 do melhor ponto da grade sobre o base.
 
+Resultado com o professor registrado, o conjunto gte + granite (`runs/lora_k1_ensemble.json`,
+nDCG@10 no dev, T4 do Kaggle, 31 minutos, pico de 1,28 GB de VRAM e 3,55 GB de RAM, já medido como
+pico; nenhum par faltando no cache):
+
+| Sistema | NFCorpus | SciFact | FiQA | Média |
+|---|---|---|---|---|
+| Denso base | 32,56 | 73,78 | 40,94 | 49,09 |
+| K=1, só denso (média de 3 sementes) | 32,99 | 75,27 | 40,49 | 49,58 |
+| Desvio entre sementes | 0,15 | 0,99 | 0,33 | |
+| Diferença para o base | +0,43 | +1,50 | -0,45 | +0,49 |
+| p-valor pareado | 0,243 | 0,261 | 0,497 | |
+| Híbrido base (denso + BM25) | 33,96 | 74,33 | 42,22 | 50,17 |
+| K=1 híbrido (média de 3 sementes) | 33,98 | 76,19 | 41,74 | 50,64 |
+
+- Escolha do estágio A: lr 1e-3, tau 0,02, 256 negativos aleatórios, 5 épocas. O ponto escolhido
+  valia 50,42 de média no estágio A e caiu para 49,58 nas sementes novas: 0,84 ponto era sorte da
+  escolha.
+- Portão: aprovado pela regra (acima do base no NFCorpus e no SciFact e na média), sem nenhuma
+  diferença significativa. No FiQA o aluno fica abaixo do base, e 66 dos 96 pontos da grade
+  também.
+- Dois professores melhores não deram um aluno melhor: +0,49 de média contra +0,46 com o gte
+  sozinho, embora o conjunto reordene o top-50 melhor que o gte (35,69 / 77,32 / 49,19 contra
+  34,25 / 75,93 / 49,10 na fase 2a). Mais um
+  sinal de que o gargalo é o aluno (fase 3b).
+- Juiz sem rótulo: tau de Kendall 0,60 (gte), 0,53 (granite) e 0,60 (conjunto); escolher pelo
+  juiz custa 0,40 a 0,41 ponto de um ganho de 1,33 do melhor ponto da grade. Aqui nenhum juiz é
+  independente, porque os dois professores treinaram o aluno.
+
 ## Mudança do corpus
 
 ```
@@ -248,8 +277,8 @@ do repo, seleção no próprio dev, não são resultados do método) apontam par
 índice:
 
 - O índice fixo de documentos não é o teto: um vetor de consulta livre por pergunta de dev,
-  ajustado ao professor sobre os 50 candidatos, chega a +3,1 / +2,2 / +8,5 pontos de nDCG@10
-  (NFCorpus / SciFact / FiQA).
+  ajustado ao professor sobre os 50 candidatos, chega a +3,05 / +2,12 / +8,48 pontos de nDCG@10
+  (NFCorpus / SciFact / FiQA, depois de 500 passos).
 - O aluno fica aquém do que o próprio treino pede: a perda de destilação cai só 15% a 29% nas
   perguntas de treino (12% a 20% no dev), enquanto os vetores livres a derrubam em mais de 90%.
 - Uma memória sem treino das perguntas de treino (o resíduo do vetor livre de cada uma, somado com
