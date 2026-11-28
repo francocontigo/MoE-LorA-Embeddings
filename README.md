@@ -440,6 +440,89 @@ relevantes ficam fora do top-50; no NFCorpus e no FiQA a fusão com o esparso fi
 ponto. A escolha da fusão com BM25 foi feita antes desta medida; a medida mostra que ela se
 sustenta no dev.
 
+## Fase 4: experts de memória
+
+```
+uv run python run.py memory-moe                  # depois de run.py lora-k1; professor: conjunto gte + granite
+uv run python run.py memory-moe --teachers gte   # depois de run.py lora-k1 --teachers gte
+```
+
+Por quê: na metade `report` da fase 3b o adaptador LoRA treinado não se sustenta (o `k1` da fase 3
+fica a +0,06 e -0,04 do base com os dois professores) e as variantes treinadas trocam de sinal de
+um professor para o outro, enquanto a memória não paramétrica das perguntas de treino é o único
+ganho que se repete (+0,69 e +0,60 sobre o base), e memória mais adaptador é o melhor sistema nas
+duas rodadas. A fase 4 põe a memória no centro: os "experts" passam a ser memórias por grupo de
+perguntas, e a mistura original de LoRAs vira controle.
+
+Mesmas perguntas de treino, candidatos, alvos dos professores e cache estrito da fase 3 e 3b; mesmas
+metades do dev (`dev_halves`): toda escolha na `select`, todo número reportado e todo teste na
+`report`. O registro da memória são as perguntas de treino dos três datasets juntas, com os vetores
+livres de `fit_free` nos mesmos ajustes da 3b. Encoder base, salvo onde o braço diz outro; só denso;
+nenhuma pergunta de teste.
+
+Braços:
+
+- `base` e `memory_pooled`: a memória da 3b sobre o base, k {20, 50} x lambda {0,25; 0,5} escolhidos
+  na `select`. É a referência do portão.
+- `memory_clusters`: k-means (`KMeans` do scikit-learn, semente 0, `n_init` 10) sobre os embeddings
+  base normalizados das perguntas de treino, K {1, 4, 8, 16} (K = 1 é a memória única com o limiar de volta
+  ao base). Os membros de cada grupo são as perguntas mais próximas do centróide por cosseno, a mesma
+  regra que roteia as perguntas novas. Cada pergunta de dev vai para o centróide
+  mais próximo por cosseno e busca as vizinhas só entre as perguntas desse grupo (mesma grade de k e
+  lambda). Abaixo de um limiar de cosseno ao centróide, fica no base, sem deslocamento; limiar {sem
+  limiar, percentil 5, percentil 10 do cosseno das perguntas de treino ao próprio centróide}.
+  Escolhe (K, k, lambda, limiar) na `select` pela média dos três datasets.
+- Controles, na escolha do `memory_clusters`:
+  - `memory_random_clusters`: o mesmo K com as perguntas sorteadas nos grupos (semente fixa),
+    centróide = média dos membros, roteamento igual (o percentil do limiar é recalculado nesses
+    grupos).
+  - `memory_oracle_dataset`: cada pergunta de dev usa a memória do próprio dataset (o domínio
+    verdadeiro; referência de teto para o roteamento).
+  - `memory_clusters_lambda_per_cluster`: lambda por grupo escolhido na `select` entre {0; 0,25;
+    0,5} (0 = o grupo fica no base); grava quantos grupos ficam com cada valor.
+  - `moe_lora`: o desenho original, um LoRA da fase 3 por grupo do k-means (os mesmos grupos),
+    treinado só com as perguntas do grupo, com a escolha da fase 3 (lr, tau, n_neg, épocas de
+    `runs/lora_k1_<professores>.json`), sementes 1 a 3; roteamento duro ao expert do centróide mais
+    próximo, base abaixo do mesmo limiar. `moe_lora_wise`: os mesmos experts com o delta do LoRA
+    vezes lambda {0,5; 1,0}, escolhido na `select`. `moe_lora_memory`: a memória escolhida somada ao
+    melhor dos dois na `select` (resíduos relativos aos embeddings de treino desse sistema, por
+    semente, como na 3b). Adaptadores em `cache/adapters/moe_<professores>_K<K>_c<i>_seed<s>/`, com o
+    sha256 no JSON.
+  - `memory_on_k1`: a memória escolhida sobre os adaptadores da fase 3, sementes 1 a 3 (a regra da
+    3b escolheu memória sobre o `k1` com o conjunto).
+- `log_size_curve`: o `memory_pooled` na sua escolha com o registro reduzido a 10%, 25%, 50% e 100%
+  das perguntas de treino, sorteio estratificado por dataset, 3 sorteios por fração com sementes
+  fixas; média e desvio na `report`. Pergunta de empresa: quantas perguntas registradas a memória
+  precisa?
+
+Portão, fixado antes de rodar (também gravado em `gate_rule` no JSON): o `memory_clusters` (escolhido
+na `select`) ganha do `memory_pooled` (escolhido na `select`) na média dos três datasets na metade
+`report` E o teste pareado de sinais aleatórios (`paired_randomization`, 10.000 permutações, bilateral)
+sobre o nDCG@10 por pergunta da `report` dos três datasets juntos, cada pergunta com peso 1 / (3 x o
+tamanho da `report` do seu dataset), de modo que a estatística testada é a diferença na média dos três,
+dá p < 0,05. Se falhar, o achado
+reportado é que uma memória única basta. O portão só conta se o K escolhido for maior que 1: com K = 1
+e limiar, o sistema é a memória única com volta ao base, reportada como `memory_pooled_fallback`, e
+passar ali diria que a volta ao base ajuda, não os grupos. Texto gravado no JSON:
+
+> memory_clusters (picked on select) beats memory_pooled (picked on select) on the report-half macro
+> AND the paired sign-flip test (paired_randomization, 10,000 permutations, two-sided) over the
+> per-query report-half nDCG@10 of the three datasets concatenated, each query weighted by
+> 1 / (3 x its dataset's report size) so that the test statistic is the macro difference, gives
+> p < 0.05. If it fails, the reported finding is that a single pooled memory suffices. The gate
+> counts only if the picked K > 1: K = 1 with a threshold is the pooled memory plus a base
+> fallback, reported as memory_pooled_fallback (a pass there would mean the fallback helps, not the
+> groups).
+
+Reporta também, sem portão: cada braço contra o `base` e contra o `memory_pooled`, por dataset e com
+os três juntos; os números da `select` de cada braço; as escolhas; tamanho de cada grupo e quantas
+perguntas de cada dataset ele tem (pureza); a parcela das perguntas da `report` que cai no base pelo
+limiar; as sementes do k-means e do sorteio e o sha256 dos centróides. Grava
+`runs/memory_moe_<professores>.json` no início (com o portão) e depois de cada bloco, no mesmo
+arquivo.
+
+Resultado: a preencher pelo run.
+
 ## Rodando no Kaggle
 
 As rodadas longas de GPU também rodam na GPU gratuita do Kaggle (T4), com o mesmo código e o mesmo
