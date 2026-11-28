@@ -142,6 +142,30 @@ entra: nenhuma pergunta de teste é buscada nem avaliada.
 - Os três adaptadores do estágio B ficam em `cache/adapters/k1_<professores>_seed<i>/` (formato
   PEFT), como controle da fase seguinte. Grava `runs/lora_k1_<professores>.json`.
 
+Resultado com o gte como único professor (`runs/lora_k1_gte.json`, nDCG@10 no dev, T4 do Kaggle,
+31 minutos, pico de 1,41 GB de VRAM e 2,4 GB de RAM):
+
+| Sistema | NFCorpus | SciFact | FiQA | Média |
+|---|---|---|---|---|
+| Denso base | 32,56 | 73,78 | 40,94 | 49,09 |
+| K=1, só denso (média de 3 sementes) | 33,51 | 73,80 | 41,34 | 49,55 |
+| Desvio entre sementes | 0,04 | 0,28 | 0,12 | |
+| Diferença para o base | +0,95 | +0,02 | +0,40 | +0,46 |
+| p-valor pareado | 0,043 | 0,986 | 0,545 | |
+| Híbrido base (denso + BM25) | 33,96 | 74,33 | 42,22 | 50,17 |
+| K=1 híbrido (média de 3 sementes) | 34,39 | 74,98 | 42,39 | 50,59 |
+
+- Escolha do estágio A: lr 3e-4, tau 0,05, sem negativos aleatórios, 4 épocas.
+- Portão: aprovado pela regra (acima do base nos três datasets e na média). O ganho é pequeno e só
+  é significativo no NFCorpus. O professor reordenando o top-50 ganha de 1,4 a 6,4 pontos sobre o
+  híbrido base; o aluno fica com uma fração disso, então o gargalo aqui é o aluno, não o professor.
+- No FiQA, 82 dos 96 pontos da grade ficam abaixo do base: a perda de treino cai e o nDCG real não
+  acompanha. Com tau 0,02 o aluno piora nos três datasets; tau 0,05 é o melhor e está na borda da
+  grade, então o ótimo pode estar fora dela.
+- Juiz sem rótulo, sobre os 96 pontos: tau de Kendall 0,62 (gte, o mesmo que treinou), 0,57
+  (granite, independente) e 0,67 (conjunto). Escolher pelo juiz em vez dos rótulos custa 0,22, 0,60
+  e 0,22 ponto de nDCG médio, de um ganho de 0,83 do melhor ponto da grade sobre o base.
+
 ## Mudança do corpus
 
 ```
