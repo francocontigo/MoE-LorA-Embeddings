@@ -200,11 +200,57 @@ def teacher_dev():
         print(model, {k: info[k] for k in ["precision", "max_length", "batch", "pairs_per_second", "train_labelling_hours_est", "peak_vram_gb"] if k in info})
 
 
+def label_train():
+    """Score the top-50 candidates of every train question with the chosen teachers, so later
+    phases read the labels from cache/. Only train query ids are used: no train label is read,
+    and candidates() refuses test query ids."""
+    cap_vram()
+    import torch
+
+    from moe_lora.data import DATASETS, check_leakage, load
+    from moe_lora.teacher import CANDIDATES, ENSEMBLE, TEACHERS, candidates, teacher_run
+
+    # git state at the start: the run takes hours and the repo moves on meanwhile
+    out = {"git_commit": _git("rev-parse", "HEAD"), "git_dirty": bool(_git("status", "--porcelain", "-uall", "--", ".", ":!runs")),
+           "candidates": CANDIDATES, "alpha": {}, "queries_train": {}, "pairs_train": {}, "teachers": {}}
+    data = {}
+    for name in DATASETS:
+        d = load(name)
+        check_leakage(d["queries"], d["qrels"])
+        out["alpha"][name], cands = candidates(d, name, list(d["qrels"]["train"]))
+        data[name] = (d, cands)
+        out["queries_train"][name], out["pairs_train"][name] = len(cands), sum(map(len, cands.values()))
+        print(name, "candidates ready", flush=True)
+    # fail here, before the GPU hours: RAM peaks while building candidates, and the lists must
+    # come from the same fusion the teachers were measured on
+    peak_memory()
+    with open("runs/teacher_dev.json") as f:
+        assert out["alpha"] == json.load(f)["alpha"], "fusion weight differs from the teacher-dev run"
+
+    for model in ENSEMBLE:  # one teacher at a time on the GPU
+        torch.cuda.reset_peak_memory_stats()
+        info = {**TEACHERS[model], "pairs_per_second": {}, "scored_pairs": {}, "gpu_seconds": {}, "new_pairs": {}}
+        for name, (d, cands) in data.items():
+            _, stats = teacher_run(model, d, cands, f"{name}-train")  # dev used the bare name
+            info["scored_pairs"][name], info["gpu_seconds"][name], info["new_pairs"][name] = stats["scored"], stats["seconds"], stats["new"]
+            info["pairs_per_second"][name] = stats["scored"] / stats["seconds"] if stats["scored"] else None
+            print(model, name, stats, flush=True)
+        info.update(peak_memory())  # VRAM peak is this teacher's; RAM peak is process-wide so far
+        if not sum(info["new_pairs"].values()):  # all from cache: nothing ran, the number is only the context headroom
+            info["peak_vram_gb"] = None
+        out["teachers"][model] = info
+
+    out.update(peak_memory())
+    out["versions"] = {lib: version(lib) for lib in LIBS}
+    with open("runs/label_train.json", "w") as f:
+        json.dump(out, f, indent=1)
+
+
 def _git(*args):
     return subprocess.run(["git", *args], capture_output=True, text=True).stdout.strip()
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["baselines", "teacher-dev"])
-    {"baselines": baselines, "teacher-dev": teacher_dev}[parser.parse_args().command]()
+    parser.add_argument("command", choices=["baselines", "teacher-dev", "label-train"])
+    {"baselines": baselines, "teacher-dev": teacher_dev, "label-train": label_train}[parser.parse_args().command]()

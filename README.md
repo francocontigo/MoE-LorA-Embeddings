@@ -77,3 +77,18 @@ Portão: 1 ponto ou mais acima do melhor híbrido base em pelo menos 2 dos 3 dat
   cache. O limite de 2 GB foi imposto pelo alocador durante a pontuação.
 - O card do granite não lista todos os dados de treino da IBM; os três datasets não aparecem
   entre as fontes nomeadas, mas isso não está confirmado.
+
+## Rótulos do treino (fase 2b)
+
+```
+uv run python run.py label-train
+```
+
+Pontua o top-50 da fusão denso+BM25 de cada pergunta de treino dos três datasets com os dois
+professores escolhidos (`ENSEMBLE` em `moe_lora/teacher.py`): primeiro o gte inteiro, depois o
+granite. Só usa os ids das perguntas de treino; os rótulos de relevância do treino não são lidos e
+nenhuma pergunta de teste entra. As notas ficam no cache por par em `cache/teacher__*.sqlite`, de
+onde as fases seguintes as leem. Leva cerca de 14 horas. Se for interrompido, rodar o mesmo comando
+de novo retoma de onde parou: só os pares que faltam vão para a GPU. Grava `runs/label_train.json`
+(pares, vazão, pico de VRAM por professor, pico de RAM). O pico de VRAM é o do último processo:
+depois de uma retomada ele cobre só os pares que faltavam.
