@@ -1,3 +1,4 @@
+import hashlib
 import random
 
 from datasets import load_dataset
@@ -52,6 +53,14 @@ def load(name):
     drop("train", "dev")
     return {"doc_ids": doc_ids, "docs": docs, "queries": queries, "qrels": qrels,
             "dropped": {s: sorted(ids) for s, ids in dropped.items()}}
+
+
+def dev_halves(name, qids):
+    """The dev questions of one dataset split into a "select" half (model selection) and a
+    "report" half (every reported number): qids sorted by sha1 of "name:qid", cut in the middle.
+    Deterministic and independent of the input order; select has the smaller half."""
+    order = sorted(qids, key=lambda q: hashlib.sha1(f"{name}:{q}".encode()).hexdigest())
+    return {"select": order[:len(order) // 2], "report": order[len(order) // 2:]}
 
 
 def _norm(text):
