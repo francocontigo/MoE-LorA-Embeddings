@@ -27,7 +27,7 @@ Conventions:
 | 3 | One generalist query LoRA (K=1) | seed mean > base dense on >= 2 of 3, macro > base | **passed** by the rule with both teachers, no significant difference: gte +0.46 macro, ensemble +0.49 | `runs/lora_k1_gte.json` (`9989883`), `runs/lora_k1_ensemble.json` (`be19465`) |
 | ext. 1 | Label-free judge | none (observational) | measured with gte run | `runs/lora_k1_gte.json` |
 | ext. 2 | Corpus change (drift) | none | measured with gte; inconclusive | `runs/drift_gte.json` (`7d8cb07`) |
-| 3b | A better student (arms on dev halves) | none | measured with gte: best memory over capacity +1.16 macro on `report`; ensemble run pending | `runs/lora_3b_gte.json` (`9ec7d0e`) |
+| 3b | A better student (arms on dev halves) | none | measured with both teachers: trained arms unstable; the memory replicates (+0.69 / +0.60 over base) | `runs/lora_3b_gte.json` (`9ec7d0e`), `runs/lora_3b_ensemble.json` (`60f45fe`) |
 | 4-7 | MoE, reassignment, growth, final test | see plan | not started | the plan |
 | ext. 3 | Output-vector adapter for closed API embeddings | none | not started | the plan |
 
@@ -651,7 +651,38 @@ Findings:
 - By the phase rule (best `select` macro), the phase 4 student would be memory over capacity
   (48.59 vs 48.56 for wise, effectively tied); the decision waits for the ensemble run.
 
-> TODO: once both exist, `drift --teachers ensemble` and `lora-3b --teachers ensemble` if run.
+#### Phase 3b with the registered teacher (gte + granite ensemble)
+
+Source: `runs/lora_3b_ensemble.json` (run at `de17234` on a Kaggle T4, committed in `60f45fe`;
+43 min; peak VRAM 1.61 GB; peak RAM 3.55 GB; `missing_pairs` 0). Same `report` half.
+
+| Arm | NFCorpus | SciFact | FiQA | Macro | Macro - base | Select macro | p vs base (NF / SF / FQ) |
+|---|---|---|---|---|---|---|---|
+| base | 33.48 | 78.12 | 41.27 | 50.96 |  | 47.22 |  |
+| k1 | 33.43 ± 0.37 | 78.52 ± 0.54 | 40.79 ± 0.21 | 50.91 | -0.04 | 48.25 | 0.923 / 0.828 / 0.581 |
+| wise | 33.97 ± 0.04 | 77.84 ± 1.28 | 42.08 ± 0.31 | 51.29 | +0.34 | 48.32 | 0.195 / 0.835 / 0.209 |
+| capacity | 34.81 ± 0.52 | 76.01 ± 0.30 | 39.99 ± 0.81 | 50.27 | -0.69 | 47.36 | 0.040 / 0.330 / 0.139 |
+| twostage | 32.43 ± 0.06 | 79.04 ± 0.02 | 39.99 ± 0.08 | 50.49 | -0.47 | 46.64 | 0.089 / 0.707 / 0.106 |
+| memory_base | 34.40 | 78.75 | 41.53 | 51.56 | +0.60 | 48.02 | 0.005 / 0.624 / 0.448 |
+| memory_trained | 34.25 ± 0.18 | 79.50 ± 1.63 | 41.29 ± 0.40 | 51.68 | +0.72 | 48.43 | 0.137 / 0.484 / 0.974 |
+
+Picks (on `select`): wise lambda 0.5; capacity lr 1e-3, tau 0.05, n_neg 0, 1 epoch; twostage lr
+3e-4, 2 epochs; memory_base k 20, lambda 0.25; memory_trained on `k1` (best trained arm on
+`select`), k 50, lambda 0.25. wise lambda 0/1 checks: max abs diff 0.0 for all seeds.
+
+#### Reading both phase 3b runs together
+
+- The phase 3 adapter does not beat base on the `report` half (+0.06 with gte, -0.04 with the
+  ensemble). The +0.46 / +0.49 measured in phase 3 on the full dev came from selecting on that same
+  dev (section 7.1). C1 is not supported as it stands.
+- Trained arms are unstable across teachers: capacity +0.61 (gte) vs -0.69 (ensemble); wise +0.85 vs
+  +0.34; twostage negative in both (-0.87, -0.47).
+- The non-parametric memory is the only gain that replicates: +0.69 and +0.60 over base, and the
+  best system in both runs is memory added to an adapter (+1.16 over capacity with gte, +0.72 over
+  k1 with the ensemble). Only the NFCorpus gains are significant.
+- By the phase rule, the phase 4 student with the registered teacher is memory over k1 (select
+  macro 48.43). Given that the LoRA alone does not hold up on `report`, the scope of phase 4 is
+  under discussion (section 10).
 
 ---
 
