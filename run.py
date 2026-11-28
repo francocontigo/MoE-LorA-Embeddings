@@ -389,26 +389,8 @@ def drift(teachers):
     from moe_lora.index import DENSE_BATCH, DENSE_MODEL, DENSE_QUERY_PROMPT, DENSE_REVISION, MAX_LENGTH, search, to_run
     from moe_lora.teacher import ENSEMBLE
 
-    path = f"runs/lora_k1_{teachers}.json"
-    if not os.path.exists(path):
-        raise SystemExit(f"{path} missing: run `run.py lora-k1 --teachers {teachers}` first (drift reuses its pick)")
-    with open(path) as f:
-        k1 = json.load(f)
+    k1, adapters, hashes = _k1_adapters(teachers, "drift")
     pick = {k: k1["pick"][k] for k in ["lr", "tau", "n_neg", "epochs"]}
-    adapters = {seed: f"cache/adapters/k1_{teachers}_seed{seed}" for seed in K1_SEEDS}
-    missing = [p for p in adapters.values() if not os.path.isdir(p)]
-    if missing:  # checked before the training hours
-        raise SystemExit(f"phase 3 adapters missing: {missing}; run `run.py lora-k1 --teachers {teachers}` first")
-    if "stage_b" not in k1:  # a partial save of a lora-k1 run that died: the adapters on disk are not its own
-        raise SystemExit(f"{path} is a partial lora-k1 run (no stage_b); rerun `run.py lora-k1 --teachers {teachers}`")
-    expected = {r["seed"]: r.get("adapter_sha256") for r in k1["stage_b"]}
-    hashes = {seed: _sha256(f"{p}/adapter_model.safetensors") for seed, p in adapters.items()}
-    for seed, h in hashes.items():
-        if expected.get(seed) is None:  # lora_k1 JSONs written before the hashes were recorded
-            print(f"warning: {path} has no adapter hash for seed {seed}; {adapters[seed]} unchecked, sha256 {h} recorded", flush=True)
-        elif expected[seed] != h:
-            raise SystemExit(f"{adapters[seed]} has sha256 {h}, {path} recorded {expected[seed]}: not the adapter that run saved")
-
     members = K1_TEACHERS[teachers] or ENSEMBLE
     start = time.time()
     # git state at the start: the run takes hours and the repo moves on meanwhile
@@ -493,6 +475,289 @@ def drift(teachers):
     print(f"peak VRAM {out['peak_vram_gb']:.2f} GB, peak RAM {out['peak_ram_gb']:.2f} GB, {out['seconds'] / 60:.0f} min")
 
 
+def _k1_adapters(teachers, command):
+    """The phase 3 run JSON, its adapter paths per seed and their sha256, checked against the
+    hashes the run recorded. Stops with a message when the run or an adapter is missing, the run
+    is partial or a hash differs: checked before the training hours."""
+    path = f"runs/lora_k1_{teachers}.json"
+    if not os.path.exists(path):
+        raise SystemExit(f"{path} missing: run `run.py lora-k1 --teachers {teachers}` first ({command} reuses its outputs)")
+    with open(path) as f:
+        k1 = json.load(f)
+    adapters = {seed: f"cache/adapters/k1_{teachers}_seed{seed}" for seed in K1_SEEDS}
+    missing = [p for p in adapters.values() if not os.path.isdir(p)]
+    if missing:
+        raise SystemExit(f"phase 3 adapters missing: {missing}; run `run.py lora-k1 --teachers {teachers}` first")
+    if "stage_b" not in k1:  # a partial save of a lora-k1 run that died: the adapters on disk are not its own
+        raise SystemExit(f"{path} is a partial lora-k1 run (no stage_b); rerun `run.py lora-k1 --teachers {teachers}`")
+    expected = {r["seed"]: r.get("adapter_sha256") for r in k1["stage_b"]}
+    hashes = {seed: _sha256(f"{p}/adapter_model.safetensors") for seed, p in adapters.items()}
+    for seed, h in hashes.items():
+        if expected.get(seed) is None:  # lora_k1 JSONs written before the hashes were recorded
+            print(f"warning: {path} has no adapter hash for seed {seed}; {adapters[seed]} unchecked, sha256 {h} recorded", flush=True)
+        elif expected[seed] != h:
+            raise SystemExit(f"{adapters[seed]} has sha256 {h}, {path} recorded {expected[seed]}: not the adapter that run saved")
+    return k1, adapters, hashes
+
+
+def fusion_dev():
+    """Dev evidence for the candidate list the teachers rerank: per dataset, for dense, BM25 and
+    the two convex fusions with dense (alpha picked on dev as in the baselines), dev nDCG@10, the
+    recall of the relevant judgments (grade > 0) in the top-50 and the oracle nDCG@10 of the
+    top-50 (the ceiling of a perfect reranker on that list). Documents an existing choice."""
+    cap_vram()
+    from moe_lora.data import DATASETS, check_leakage, load
+    from moe_lora.index import bm25, convex, dense, dev_alpha, learned_sparse, to_run
+    from moe_lora.teacher import CANDIDATES, oracle
+
+    out = {"git_commit": _git("rev-parse", "HEAD"), "git_dirty": bool(_git("status", "--porcelain", "-uall", "--", ".", ":!runs")),
+           "candidates": CANDIDATES, "recall": "micro: relevant (grade > 0) judgments in the top-k over all relevant judgments",
+           "alpha": {}, "queries_dev": {}, "ndcg10_dev": {}, "recall_dev": {}, "oracle_ndcg10_dev": {}, "seconds": {}}
+    for name in DATASETS:
+        t0 = time.time()
+        d = load(name)
+        check_leakage(d["queries"], d["qrels"])
+        qrels = d["qrels"]["dev"]
+        dev = list(qrels)
+        texts = [d["queries"][q] for q in dev]
+        den, bm, spa = dense(d["docs"], texts, name), bm25(d["docs"], texts), learned_sparse(d["docs"], texts, name)
+        lists = {"dense": den, "bm25": bm}
+        for label, other in [("dense+bm25_convex", bm), ("dense+sparse_convex", spa)]:
+            out["alpha"].setdefault(label, {})[name], _ = dev_alpha(den, other, dev, d["doc_ids"], qrels)
+            lists[label] = convex(den, other, out["alpha"][label][name])
+        rel = {q: {doc for doc, g in r.items() if g > 0} for q, r in qrels.items()}
+        for label, res in lists.items():
+            run = to_run(dev, d["doc_ids"], res)
+            top = {q: dict(sorted(r.items(), key=lambda x: -x[1])[:CANDIDATES]) for q, r in run.items()}
+            out["ndcg10_dev"].setdefault(label, {})[name] = 100 * ndcg10(qrels, run)[0]
+            out["recall_dev"].setdefault(label, {})[name] = 100 * sum(len(rel[q] & top[q].keys()) for q in dev) / sum(map(len, rel.values()))
+            out["oracle_ndcg10_dev"].setdefault(label, {})[name] = 100 * ndcg10(qrels, oracle(top, qrels))[0]
+        out["queries_dev"][name], out["seconds"][name] = len(dev), time.time() - t0
+        print(name, "done", flush=True)
+    out.update(peak_memory())
+    out["versions"] = {lib: version(lib) for lib in LIBS}
+    _save(out, "runs/fusion_dev.json")
+
+    print(f"\n{f'dev: nDCG@10 / recall@{CANDIDATES} / oracle nDCG@10 of top-{CANDIDATES}':<36}" + "".join(f"{n:>24}" for n in out["queries_dev"]))
+    for label in out["ndcg10_dev"]:
+        print(f"{label:<36}" + "".join(f"{out['ndcg10_dev'][label][n]:>8.2f}{out['recall_dev'][label][n]:>8.2f}"
+                                       f"{out['oracle_ndcg10_dev'][label][n]:>8.2f}" for n in out["queries_dev"]))
+    print("alpha:", out["alpha"])
+
+
+# Phase 3b grids (selection on the select half of dev, seed 0; then the pick with K1_SEEDS)
+WISE = [0.5, 1.0, 1.5, 2.0]  # LoRA delta scale on the phase 3 adapters (1 = phase 3 itself, kept so wise never drops below k1 by construction)
+GRID_3B = [{"lr": lr, "tau": tau, "n_neg": n} for lr in (1e-4, 3e-4, 1e-3) for tau in (0.05, 0.1) for n in (0, 256)]
+TWOSTAGE = [{"lr": lr} for lr in (1e-4, 3e-4, 1e-3)]
+MEMORY = [{"k": k, "lam": lam} for k in (20, 50) for lam in (0.25, 0.5)]
+LORA_3B = {"r": 16, "lora_alpha": 32, "lora_dropout": 0.0, "use_dora": False, "use_rslora": False,
+           # every linear layer of the BERT encoder on the query path; the pooler (pooler.dense) is not matched
+           "target_modules": ["query", "key", "value", "attention.output.dense", "intermediate.dense", "output.dense"]}
+
+
+def lora_3b(teachers):
+    """A better student before the experts: arms base, k1 (phase 3 adapters), wise (k1 delta
+    scaled), capacity (bigger LoRA, no backbone dropout), twostage (regression to per-question
+    free vectors) and memory (kNN residuals of the train questions, on base and on the best
+    trained arm). Every choice is made on the select half of dev; every reported number and
+    p-value uses only the report half. Training data exactly as phase 3. No gate."""
+    cap_vram()
+    import gc
+    from statistics import mean, stdev
+
+    import numpy as np
+    import torch
+    from sentence_transformers import SentenceTransformer
+
+    from moe_lora.data import DATASETS, check_leakage, dev_halves, load
+    from moe_lora.evaluate import DEVICE, paired_randomization
+    from moe_lora.experts import EPOCHS, LORA, fit_free, lora_modules, memory, prepare, scale_lora, student, train
+    from moe_lora.index import DENSE_BATCH, DENSE_MODEL, DENSE_QUERY_PROMPT, DENSE_REVISION, MAX_LENGTH, search, to_run
+    from moe_lora.teacher import ENSEMBLE
+
+    k1, adapters, hashes = _k1_adapters(teachers, "lora-3b")
+    members = K1_TEACHERS[teachers] or ENSEMBLE
+    start = t0 = time.time()
+    # git state at the start: the run takes hours and the repo moves on meanwhile
+    out = {"git_commit": _git("rev-parse", "HEAD"), "git_dirty": bool(_git("status", "--porcelain", "-uall", "--", ".", ":!runs")),
+           "teachers": members, "k1_pick": k1["pick"], "k1_adapter_sha256": hashes, "lora_capacity": LORA_3B, "seeds": K1_SEEDS,
+           "grid_space": {"wise": WISE, "capacity": GRID_3B, "twostage": TWOSTAGE, "memory": MEMORY, "epochs": EPOCHS},
+           "settings": {"halves": "data.dev_halves: dev qids sorted by sha1('name:qid'), first half select, second report",
+                        "selection": "best macro over datasets of dense nDCG@10 on the select half (seed 0 for the grids, "
+                        "seed mean for wise and memory); first wins ties",
+                        "report": "report half only; std = sample std over seeds (n-1); p = paired sign-flip test, 10000 "
+                        "permutations, seed 0, per-query seed-mean dense nDCG@10",
+                        "capacity": "backbone in eval mode while training (no dropout), LoRA dropout 0",
+                        "twostage": "stage 1 experts.fit_free from the base query embeddings (Adam 3e-3, 60 steps, tau 0.05, "
+                        "256 negatives, seed 0); stage 2 the phase 3 LoRA and its training (backbone dropout on), loss "
+                        "mean(1 - cos(student, free))",
+                        "memory": "log = train questions of all datasets pooled; keys = base embeddings, residual = free - "
+                        "train embedding under the system; neighbours by base cosine, softmax(sim / 0.05) over top k"},
+           "alpha_candidates": {}, "queries_train": {}, "missing_pairs": {}, "halves": {}, "seconds": {},
+           "grids": {}, "picks": {}, "select": {}, "losses": {}, "checks": {}}
+    path = f"runs/lora_3b_{teachers}.json"
+    sets, halves = {}, {}
+    for name in DATASETS:
+        d = load(name)
+        check_leakage(d["queries"], d["qrels"])
+        sets[name] = prepare(d, name, list(d["qrels"]["train"]), members, f"{name}-train")  # exactly as phase 3
+        halves[name] = dev_halves(name, sets[name]["dev_qids"])
+        out["alpha_candidates"][name], out["queries_train"][name] = sets[name]["alpha"], len(sets[name]["texts"])
+        out["missing_pairs"][name], out["halves"][name] = sets[name]["missing_pairs"], {h: len(q) for h, q in halves[name].items()}
+        print(name, "ready", flush=True)
+    del d
+    peak_memory()  # fail before the training hours if building the candidates went past the RAM limit
+    out["seconds"]["prepare"] = time.time() - t0
+
+    enc = lambda model, texts: model.encode(texts, prompt=DENSE_QUERY_PROMPT, batch_size=DENSE_BATCH, normalize_embeddings=True,
+                                            convert_to_numpy=True)
+    dev_emb = lambda model: {n: enc(model, s["dev_texts"]) for n, s in sets.items()}
+
+    def per_query(E):  # E {name: dev query embeddings} -> {name: {qid: dense nDCG@10}}
+        return {n: ndcg10(s["dev_qrels"], to_run(s["dev_qids"], s["doc_ids"], search(E[n], s["docs"])))[1] for n, s in sets.items()}
+
+    def half(p, which):  # 100 x nDCG@10 per dataset and macro on one half
+        by = {n: 100 * mean(p[n][q] for q in halves[n][which]) for n in DATASETS}
+        return {**by, "macro": mean(by.values())}
+
+    def seed_mean(ps, which):  # half() averaged over seeds
+        rows = [half(p, which) for p in ps]
+        return {k: mean(r[k] for r in rows) for k in rows[0]}
+
+    # per arm: per seed, per-query dense nDCG@10 on all of dev; emb: per seed {name: (dev, train) embeddings}
+    pq, emb = {}, {}
+
+    def system(arm, model):
+        E = {n: (enc(model, s["dev_texts"]), enc(model, s["texts"])) for n, s in sets.items()}
+        emb.setdefault(arm, []).append(E)
+        pq.setdefault(arm, []).append(per_query({n: e[0] for n, e in E.items()}))
+
+    t0 = time.time()
+    model = student(0)  # untrained adapter (B = 0): the base model, same code path
+    system("base", model)
+    base_dev = {n: e[0] for n, e in emb["base"][0].items()}
+    free, out["losses"]["free_fit"] = {}, {}
+    for n, s in sets.items():  # stage 1 of twostage, also the memory's targets
+        free[n], out["losses"]["free_fit"][n] = fit_free(emb["base"][0][n][1], s)
+        s["free"] = torch.from_numpy(free[n]).to(DEVICE)
+    out["select"]["base"] = seed_mean(pq["base"], "select")
+    out["seconds"]["base_and_free"] = time.time() - t0
+    print("base select", out["select"]["base"], "| free fit loss", out["losses"]["free_fit"], flush=True)
+
+    # k1 and wise: the phase 3 adapters, delta scaled by lambda
+    t0 = time.time()
+    wise = {lam: [] for lam in WISE}
+    for seed in K1_SEEDS:
+        model = None
+        gc.collect()  # the previous seed's model sits in a reference cycle: free it before loading the next
+        torch.cuda.empty_cache()
+        model = SentenceTransformer(DENSE_MODEL, revision=DENSE_REVISION, device=DEVICE)
+        model.max_seq_length = MAX_LENGTH
+        model.load_adapter(adapters[seed])
+        system("k1", model)
+        for lam in WISE:
+            scale_lora(model, lam)
+            wise[lam].append(per_query(dev_emb(model)))
+        check = {}
+        for lam, ref in [(1.0, {n: e[0] for n, e in emb["k1"][-1].items()}), (0.0, base_dev)]:
+            scale_lora(model, lam)
+            E = dev_emb(model)
+            check[f"lambda{lam:g}"] = max(float(np.abs(E[n] - ref[n]).max()) for n in sets)
+        out["checks"].setdefault("wise_max_abs_diff", {})[seed] = check  # lambda1 vs k1, lambda0 vs base
+    out["select"]["k1"] = seed_mean(pq["k1"], "select")
+    out["grids"]["wise"] = [{"lam": lam, "select": seed_mean(ps, "select")} for lam, ps in wise.items()]
+    lam = max(out["grids"]["wise"], key=lambda g: g["select"]["macro"])["lam"]
+    out["picks"]["wise"] = {"lam": lam}
+    pq["wise"], out["select"]["wise"] = wise[lam], seed_mean(wise[lam], "select")
+    out["seconds"]["k1_wise"] = time.time() - t0
+    print("wise", out["grids"]["wise"], "checks", out["checks"]["wise_max_abs_diff"], flush=True)
+    _save(out, path)
+
+    def trained_arm(arm, configs, lora, **kw):
+        """Grid at seed 0 picked on select (config, epochs), then K1_SEEDS at the pick; adapters saved."""
+        t0 = time.time()
+        grid = out["grids"][arm] = []
+        for cfg in configs:
+            model = None  # lets student() free the previous one
+            model = student(0, lora)
+            if not grid:
+                out["checks"][f"{arm}_lora_modules"] = mods = lora_modules(model)
+                out["checks"][f"{arm}_trainable_params"] = sum(p.numel() for p in model.parameters() if p.requires_grad)
+                print(arm, len(mods), "LoRA modules, e.g.", mods[:7], "| trainable", out["checks"][f"{arm}_trainable_params"], flush=True)
+            grid.append({**cfg, "epochs": [{"epoch": e, "loss": loss, "select": half(per_query(dev_emb(model)), "select")}
+                                           for e, loss in train(model, sets, epochs=EPOCHS, **cfg, **kw)]})
+            print(arm, cfg, [round(h["select"]["macro"], 2) for h in grid[-1]["epochs"]], flush=True)
+        best, ep = max(((g, h) for g in grid for h in g["epochs"]), key=lambda x: x[1]["select"]["macro"])
+        cfg = {k: best[k] for k in configs[0]}
+        out["picks"][arm] = {**cfg, "epochs": ep["epoch"], "select_seed0": ep["select"]}
+        _save(out, path)  # the grid on disk before the seeds
+        runs = out["losses"][arm] = []
+        for seed in K1_SEEDS:
+            model = None
+            model = student(seed, lora)
+            runs.append({"seed": seed, "loss": [loss for _, loss in train(model, sets, epochs=ep["epoch"], **cfg, **kw)]})
+            adapter = f"cache/adapters/3b_{arm}_{teachers}_seed{seed}"
+            model.transformers_model.save_pretrained(adapter)  # PEFT adapter only
+            runs[-1]["adapter_sha256"] = _sha256(f"{adapter}/adapter_model.safetensors")
+            system(arm, model)
+        out["select"][arm] = seed_mean(pq[arm], "select")
+        out["seconds"][arm] = time.time() - t0
+        print(arm, "pick", out["picks"][arm], "| seeds select", out["select"][arm], flush=True)
+        _save(out, path)
+
+    model = None  # one model on the GPU at a time: student() frees this one
+    trained_arm("capacity", GRID_3B, LORA_3B, dropout=False)
+    trained_arm("twostage", TWOSTAGE, LORA, tau=None, n_neg=0, regress=True)
+
+    # memory: on base and on the best trained arm by select (seed mean), each seed with its own embeddings
+    t0 = time.time()
+    keys = torch.from_numpy(np.concatenate([emb["base"][0][n][1] for n in DATASETS]))
+    targets = np.concatenate([free[n] for n in DATASETS])
+
+    def with_memory(E, k, lam):
+        res = torch.from_numpy(targets - np.concatenate([E[n][1] for n in DATASETS]))
+        return {n: memory(torch.from_numpy(E[n][0]), torch.from_numpy(base_dev[n]), keys, res, k, lam).numpy() for n in DATASETS}
+
+    best = max(["k1", "capacity", "twostage"], key=lambda a: out["select"][a]["macro"])
+    for arm, on in [("memory_base", "base"), ("memory_trained", best)]:
+        grid = {(g["k"], g["lam"]): [per_query(with_memory(E, **g)) for E in emb[on]] for g in MEMORY}
+        out["grids"][arm] = [{"k": k, "lam": lam, "select": seed_mean(ps, "select")} for (k, lam), ps in grid.items()]
+        pick = max(out["grids"][arm], key=lambda g: g["select"]["macro"])
+        out["picks"][arm] = {"on": on, "k": pick["k"], "lam": pick["lam"]}
+        pq[arm] = grid[pick["k"], pick["lam"]]
+        out["select"][arm] = pick["select"]
+        E = with_memory(emb[on][0], MEMORY[0]["k"], 0.0)
+        out["checks"][f"{arm}_lambda0_max_abs_diff"] = max(float(np.abs(E[n] - emb[on][0][n][0]).max()) for n in DATASETS)
+        print(arm, "on", on, out["grids"][arm], flush=True)
+    out["seconds"]["memory"] = time.time() - t0
+
+    # report half only
+    avg = {a: {n: {q: mean(p[n][q] for p in ps) for q in ps[0][n]} for n in DATASETS} for a, ps in pq.items()}
+    out["report"], out["p_value_report"], out["per_query_dense_seed_mean"] = {}, {}, avg
+    for a, ps in pq.items():
+        rows = [half(p, "report") for p in ps]
+        out["report"][a] = {k: {"seeds": [r[k] for r in rows], "mean": mean(r[k] for r in rows),
+                                "std": stdev(r[k] for r in rows) if len(rows) > 1 else None} for k in rows[0]}
+        out["p_value_report"][a] = {f"vs_{ref}": {n: paired_randomization([avg[a][n][q] for q in halves[n]["report"]],
+                                                                        [avg[ref][n][q] for q in halves[n]["report"]]) for n in DATASETS}
+                                    for ref in ["base", "k1"] if ref != a}
+    out["seconds"]["total"] = time.time() - start
+    out["versions"] = {lib: version(lib) for lib in LIBS}
+    _save(out, path)
+    peak_memory()  # the RAM limit still fails the run, after the results are on disk
+
+    cols = [*DATASETS, "macro"]
+    print(f"\n{'dense nDCG@10, report half':<30}" + "".join(f"{c:>16}" for c in cols) + f"{'select macro':>14}  p vs base / vs k1")
+    for a, r in out["report"].items():
+        cell = lambda c: f"{r[c]['mean']:.2f}" + (f" +-{r[c]['std']:.2f}" if r[c]["std"] is not None else "")
+        p = out["p_value_report"][a]
+        print(f"{a:<30}" + "".join(f"{cell(c):>16}" for c in cols) + f"{out['select'][a]['macro']:>14.2f}  "
+              + " / ".join(",".join(f"{v:.3f}" for v in p[k].values()) if k in p else "-" for k in ["vs_base", "vs_k1"]))
+    print("picks:", out["picks"])
+    print("halves (select/report):", out["halves"])
+    print(f"peak VRAM {out['peak_vram_gb']:.2f} GB, peak RAM {out['peak_ram_gb']:.2f} GB, {out['seconds']['total'] / 60:.0f} min")
+
+
 def label_free(points, members):
     """Could a judge have made the stage A selection without labels? points: one dict per
     (config, epoch) with dense, macro_dense, judge and macro_judge from dev_eval. Per judge: rank
@@ -537,8 +802,8 @@ def _sha256(path):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["baselines", "teacher-dev", "label-train", "lora-k1", "drift"])
-    parser.add_argument("--teachers", choices=list(K1_TEACHERS), default="ensemble", help="lora-k1 and drift only")
+    parser.add_argument("command", choices=["baselines", "teacher-dev", "label-train", "lora-k1", "drift", "fusion-dev", "lora-3b"])
+    parser.add_argument("--teachers", choices=list(K1_TEACHERS), default="ensemble", help="lora-k1, drift and lora-3b only")
     args = parser.parse_args()
-    {"baselines": baselines, "teacher-dev": teacher_dev, "label-train": label_train,
-     "lora-k1": lambda: lora_k1(args.teachers), "drift": lambda: drift(args.teachers)}[args.command]()
+    {"baselines": baselines, "teacher-dev": teacher_dev, "label-train": label_train, "fusion-dev": fusion_dev,
+     "lora-k1": lambda: lora_k1(args.teachers), "drift": lambda: drift(args.teachers), "lora-3b": lambda: lora_3b(args.teachers)}[args.command]()
