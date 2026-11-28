@@ -36,3 +36,16 @@ Avalia no teste de NFCorpus, SciFact e FiQA: BM25 (bm25s), denso (`bge-small-en-
 aprendido (`opensearch-neural-sparse-encoding-doc-v3-distill`) e os híbridos denso+BM25 e
 denso+esparso (RRF e combinação convexa, peso escolhido no dev). Grava `runs/baselines.json` e
 imprime a comparação com os números publicados.
+
+## Escolha do professor (fase 2a)
+
+```
+uv run python run.py teacher-dev
+```
+
+Reordena o top-50 da fusão convexa denso+BM25 de cada pergunta do dev com cada cross-encoder
+candidato (`moe_lora/teacher.py`) e compara com a fusão sem reordenar, com o melhor híbrido base
+e com o teto de oráculo da própria lista de candidatos. Também mede a média de dois professores e
+a mistura professor+fusão (peso escolhido no próprio dev, portanto otimista). As notas do
+professor ficam em cache em `cache/`, por par (pergunta, documento). Grava `runs/teacher_dev.json`.
+Só usa o dev; nenhuma pergunta ou rótulo de teste entra.

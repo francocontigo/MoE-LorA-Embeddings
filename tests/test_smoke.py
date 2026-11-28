@@ -63,6 +63,30 @@ def test_unmatched_sparse_query_adds_nothing():
     assert sorted(f, key=f.get, reverse=True) == [0, 1, 2]
 
 
+def test_teacher_ensemble_oracle_mix():
+    from moe_lora.evaluate import ndcg10, pick_weight
+    from moe_lora.index import convex
+    from moe_lora.teacher import ensemble, oracle, znorm
+
+    qrels = {"q": {"a": 2, "b": 1, "z": 1}}  # z was never retrieved
+    fusion = {"q": {"a": 0.2, "b": 0.9, "c": 0.5}}
+    t1 = {"q": {"a": 3.0, "b": 1.0, "c": 2.0}}
+    t2 = {"q": {"a": 30.0, "b": 25.0, "c": 20.0}}
+    assert znorm({"q": {"x": 1.0, "y": 1.0}}) == {"q": {"x": 0.0, "y": 0.0}}
+    assert sum(znorm(t1)["q"].values()) == pytest.approx(0.0)
+    # z-scores: t1 a=1.22 b=-1.22 c=0; t2 a=1.22 b=0 c=-1.22 -> mean puts a, then b and c tied
+    e = ensemble([t1, t2])["q"]
+    assert e["a"] == pytest.approx(1.2247, abs=1e-4) and e["b"] == pytest.approx(e["c"])
+    # the oracle orders the list by grade but cannot recover z: ideal DCG still counts it
+    best, _ = ndcg10(qrels, oracle(fusion, qrels))
+    ideal = 2 + 1 / math.log2(3) + 1 / math.log2(4)  # trec_eval gain = grade
+    assert best == pytest.approx((2 + 1 / math.log2(3)) / ideal)
+    # mix weight 1 is the teacher alone, 0 the fusion alone; pick_weight keeps the best
+    mix = lambda w: dict(zip(["q"], convex([t2["q"]], [fusion["q"]], w)))
+    w, score = pick_weight([0.0, 1.0], mix, qrels)
+    assert w == 1.0 and score == pytest.approx(best)
+
+
 def test_check_leakage():
     from moe_lora.data import check_leakage
 

@@ -5,7 +5,7 @@ import subprocess
 import time
 from importlib.metadata import version
 
-from moe_lora.evaluate import cap_vram, ndcg10, peak_memory
+from moe_lora.evaluate import cap_vram, ndcg10, peak_memory, pick_weight
 
 # Published nDCG@10 on the test split: bm25s paper (arXiv 2407.03618, Table 3, Lucene k1=1.5
 # b=0.75), bge-small-en-v1.5 and opensearch doc-v3-distill model cards.
@@ -16,14 +16,13 @@ PUBLISHED = {
 }
 GATED = ["bm25", "dense"]
 TOLERANCE = 0.5
-ALPHAS = [i / 10 for i in range(11)]
 LIBS = ["torch", "sentence-transformers", "transformers", "bm25s", "PyStemmer", "datasets", "pytrec-eval-terrier", "numpy", "scipy"]
 
 
 def baselines():
     cap_vram()
     from moe_lora.data import DATASETS, check_leakage, load
-    from moe_lora.index import bm25, convex, dense, learned_sparse, rrf, to_run
+    from moe_lora.index import bm25, convex, dense, dev_alpha, learned_sparse, rrf, to_run
 
     out = {"ndcg10_test": {}, "per_query_test": {}, "alpha": {}, "ndcg10_dev_at_alpha": {}, "queries": {}, "corpus": {},
            "dropped_duplicate_queries": {}, "seconds": {}}
@@ -57,11 +56,10 @@ def baselines():
         runs = dict(results)
         for other in ["bm25", "sparse"]:
             runs[f"dense+{other}_rrf"] = rrf(results["dense"], results[other])
-            dev_scores = [score(convex(results["dense"][:n_dev], results[other][:n_dev], a), dev, "dev")[0] for a in ALPHAS]
-            best = max(range(len(ALPHAS)), key=dev_scores.__getitem__)
-            out["alpha"].setdefault(f"dense+{other}_convex", {})[name] = ALPHAS[best]
-            out["ndcg10_dev_at_alpha"].setdefault(f"dense+{other}_convex", {})[name] = 100 * dev_scores[best]
-            runs[f"dense+{other}_convex"] = convex(results["dense"], results[other], ALPHAS[best])
+            alpha, dev_score = dev_alpha(results["dense"][:n_dev], results[other][:n_dev], qids[:n_dev], d["doc_ids"], dev)
+            out["alpha"].setdefault(f"dense+{other}_convex", {})[name] = alpha
+            out["ndcg10_dev_at_alpha"].setdefault(f"dense+{other}_convex", {})[name] = 100 * dev_score
+            runs[f"dense+{other}_convex"] = convex(results["dense"], results[other], alpha)
         for system, res in runs.items():
             mean, per_query = score(res, test, "test")
             out["ndcg10_test"].setdefault(system, {})[name] = 100 * mean
@@ -96,8 +94,117 @@ def baselines():
     print(f"peak VRAM {out['peak_vram_gb']:.2f} GB, peak RAM {out['peak_ram_gb']:.2f} GB")
 
 
+GATE_POINTS = 1.0  # phase-2 gate: beat the best base hybrid on dev by this much ...
+GATE_DATASETS = 2  # ... on at least this many of the three datasets
+FP16_SAMPLE = 512  # pairs for the fp32-vs-fp16 agreement check
+
+
+def teacher_dev():
+    """Rerank the dev top-50 of the dense+BM25 fusion with each candidate teacher. Dev split only:
+    no test query or test label is used here."""
+    cap_vram()
+    import torch
+
+    from moe_lora.data import DATASETS, check_leakage, load
+    from moe_lora.index import ALPHAS, convex
+    from moe_lora.teacher import CANDIDATES, TEACHERS, candidates, ensemble, fp16_agreement, oracle, teacher_run
+
+    with open("runs/baselines.json") as f:  # reference only: best base hybrid nDCG@10 on dev
+        ref = json.load(f)["ndcg10_dev_at_alpha"]
+    best_base = {n: max(ref[s][n] for s in ref) for n in DATASETS}
+
+    out = {"candidates": CANDIDATES, "alpha": {}, "queries_dev": {}, "queries_train": {}, "best_base_hybrid_dev": best_base,
+           "ndcg10_dev": {}, "per_query_dev": {}, "mix_weight": {}, "teachers": {}, "seconds": {}}
+
+    def record(row, name, run):
+        mean, per_query = ndcg10(data[name][0]["qrels"]["dev"], run)
+        out["ndcg10_dev"].setdefault(row, {})[name] = 100 * mean
+        out["per_query_dev"].setdefault(row, {})[name] = per_query
+
+    data = {}
+    for name in DATASETS:
+        t0 = time.time()
+        d = load(name)
+        check_leakage(d["queries"], d["qrels"])
+        dev = d["qrels"]["dev"]
+        out["alpha"][name], cands = candidates(d, name, list(dev))
+        data[name] = (d, cands)
+        out["queries_dev"][name], out["queries_train"][name] = len(dev), len(d["qrels"]["train"])
+        record("fusion (dense+bm25 convex, top-50)", name, cands)
+        record("oracle ceiling of the top-50", name, oracle(cands, dev))
+        out["seconds"][f"candidates_{name}"] = time.time() - t0
+        print(name, "candidates ready", flush=True)
+
+    # fp16 safety on this card: compare against fp32 on the models small enough to run both ways
+    d, cands = data["fiqa"]
+    text = dict(zip(d["doc_ids"], d["docs"]))
+    sample = [(d["queries"][q], text[doc]) for q in cands for doc in cands[q]][:FP16_SAMPLE]
+    out["fp16_check"] = {m: fp16_agreement(m, sample) for m, c in TEACHERS.items() if c["precision"] == "fp32"}
+    print("fp16 check", out["fp16_check"], flush=True)
+
+    runs = {}
+    for model, cfg in TEACHERS.items():
+        torch.cuda.reset_peak_memory_stats()
+        info = {**cfg, "pairs_per_second": {}, "scored_pairs": {}, "gpu_seconds": {}}
+        for name in cfg.get("datasets", DATASETS):
+            d, cands = data[name]
+            runs.setdefault(model, {})[name], stats = teacher_run(model, d, cands, name)
+            record(model, name, runs[model][name])
+            info["scored_pairs"][name], info["gpu_seconds"][name] = stats["scored"], stats["seconds"]
+            info["pairs_per_second"][name] = stats["scored"] / stats["seconds"] if stats["scored"] else None
+            print(model, name, f"{out['ndcg10_dev'][model][name]:.2f}", stats, flush=True)
+        pps, seconds = info["pairs_per_second"], sum(info["gpu_seconds"].values())
+        if seconds:  # train labelling time at the dev-measured rate: per dataset, else the model's overall
+            rate = sum(info["scored_pairs"].values()) / seconds
+            info["train_labelling_hours_est"] = sum(out["queries_train"][n] * CANDIDATES / (pps.get(n) or rate) for n in DATASETS) / 3600
+        info.update(peak_memory())  # VRAM peak is this teacher's; RAM peak is process-wide so far
+        out["teachers"][model] = info
+
+    # (a) ensemble of the two teachers with the best mean dev nDCG@10 over the three datasets
+    full = [m for m in TEACHERS if "datasets" not in TEACHERS[m]]  # scored on all three
+    mean_score = {m: sum(out["ndcg10_dev"][m].values()) / len(DATASETS) for m in full}
+    top2 = sorted(full, key=mean_score.get, reverse=True)[:2]
+    ens_row = "ensemble: " + " + ".join(top2)
+    out["ensemble_members"] = top2
+    for name in DATASETS:
+        runs.setdefault(ens_row, {})[name] = ensemble([runs[m][name] for m in top2])
+        record(ens_row, name, runs[ens_row][name])
+
+    # (b) teacher (or ensemble) mixed with the fusion score, weight picked on the same dev set
+    for model in [*full, ens_row]:
+        row = f"mix[dev-tuned w]: {model} + fusion"
+        for name in DATASETS:
+            d, cands = data[name]
+            qids = list(cands)
+            mix = lambda w: dict(zip(qids, convex([runs[model][name][q] for q in qids], [cands[q] for q in qids], w)))
+            w, _ = pick_weight(ALPHAS, mix, d["qrels"]["dev"])
+            out["mix_weight"].setdefault(row, {})[name] = w
+            record(row, name, mix(w))
+
+    out["gate"] = {row: sum(v.get(n, 0) >= best_base[n] + GATE_POINTS for n in DATASETS) >= GATE_DATASETS
+                   for row, v in out["ndcg10_dev"].items()}
+    out.update(peak_memory())
+    out["git_commit"] = _git("rev-parse", "HEAD")
+    out["git_dirty"] = bool(_git("status", "--porcelain", "-uall", "--", ".", ":!runs"))
+    out["versions"] = {lib: version(lib) for lib in LIBS}
+    with open("runs/teacher_dev.json", "w") as f:
+        json.dump(out, f, indent=1)
+
+    print(f"\n{'dev nDCG@10':<86}" + "".join(f"{n:>10}" for n in DATASETS) + "  gate")
+    print(f"{'best base hybrid (runs/baselines.json)':<86}" + "".join(f"{best_base[n]:>10.2f}" for n in DATASETS))
+    for row, v in out["ndcg10_dev"].items():
+        print(f"{row:<86}" + "".join(f"{v[n]:>10.2f}" if n in v else f"{'-':>10}" for n in DATASETS) + ("  PASS" if out["gate"][row] else "  fail"))
+    print(f"\ngate: >= {GATE_POINTS} point over the best base hybrid on >= {GATE_DATASETS} of {len(DATASETS)} datasets.")
+    print("mix rows pick their weight on the same dev set they are reported on: optimistic. oracle and fusion are references.")
+    for model, info in out["teachers"].items():
+        print(model, {k: info[k] for k in ["precision", "max_length", "batch", "pairs_per_second", "train_labelling_hours_est", "peak_vram_gb"] if k in info})
+
+
+def _git(*args):
+    return subprocess.run(["git", *args], capture_output=True, text=True).stdout.strip()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["baselines"])
-    parser.parse_args()
-    baselines()
+    parser.add_argument("command", choices=["baselines", "teacher-dev"])
+    {"baselines": baselines, "teacher-dev": teacher_dev}[parser.parse_args().command]()
