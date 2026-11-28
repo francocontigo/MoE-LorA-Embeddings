@@ -1,0 +1,65 @@
+{
+ "git_commit": "67ef80dd8274cda92127498a7924c23e5b1c2799",
+ "git_dirty": false,
+ "candidates": 50,
+ "alpha": {
+  "nfcorpus": 0.5,
+  "scifact": 0.7,
+  "fiqa": 0.8
+ },
+ "queries_train": {
+  "nfcorpus": 2582,
+  "scifact": 707,
+  "fiqa": 5500
+ },
+ "pairs_train": {
+  "nfcorpus": 129100,
+  "scifact": 35350,
+  "fiqa": 275000
+ },
+ "teachers": {
+  "Alibaba-NLP/gte-reranker-modernbert-base": {
+   "revision": "f7481e6055501a30fb19d090657df9ec1f79ab2c",
+   "max_length": 512,
+   "batch": 16,
+   "precision": "fp32",
+   "params": 149605633,
+   "pairs_per_second": {
+    "nfcorpus": 13.31410165439659,
+    "scifact": 13.927066340751441,
+    "fiqa": 43.695351033602606
+   },
+   "scored_pairs": {
+    "nfcorpus": 126771,
+    "scifact": 35250,
+    "fiqa": 274979
+   },
+   "gpu_seconds": {
+    "nfcorpus": 9521.558666944504,
+    "scifact": 2531.042729139328,
+    "fiqa": 6293.095111846924
+   },
+   "new_pairs": {
+    "nfcorpus": 0,
+    "scifact": 0,
+    "fiqa": 268835
+   },
+   "peak_vram_gb": 1.232421875,
+   "peak_ram_gb": 2.99261474609375
+  }
+ },
+ "peak_vram_gb": 1.232421875,
+ "peak_ram_gb": 2.99261474609375,
+ "versions": {
+  "torch": "2.15.0+cu132",
+  "sentence-transformers": "6.3.0",
+  "transformers": "5.24.1",
+  "bm25s": "0.3.17",
+  "PyStemmer": "3.1.0",
+  "datasets": "5.2.0",
+  "pytrec-eval-terrier": "0.5.11",
+  "numpy": "2.5.5",
+  "scipy": "1.18.1",
+  "peft": "0.22.0"
+ }
+}

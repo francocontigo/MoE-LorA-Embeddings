@@ -1,0 +1,65 @@
+{
+ "git_commit": "67ef80dd8274cda92127498a7924c23e5b1c2799",
+ "git_dirty": false,
+ "candidates": 50,
+ "alpha": {
+  "nfcorpus": 0.5,
+  "scifact": 0.7,
+  "fiqa": 0.8
+ },
+ "queries_train": {
+  "nfcorpus": 2582,
+  "scifact": 707,
+  "fiqa": 5500
+ },
+ "pairs_train": {
+  "nfcorpus": 129100,
+  "scifact": 35350,
+  "fiqa": 275000
+ },
+ "teachers": {
+  "ibm-granite/granite-embedding-reranker-english-r2": {
+   "revision": "d09d3d6971b689bf9c23839e45a470874d46e13a",
+   "max_length": 512,
+   "batch": 16,
+   "precision": "fp32",
+   "params": 149605633,
+   "pairs_per_second": {
+    "nfcorpus": 23.667853913067493,
+    "scifact": 24.6433170218078,
+    "fiqa": 38.236651207325245
+   },
+   "scored_pairs": {
+    "nfcorpus": 126771,
+    "scifact": 35250,
+    "fiqa": 274979
+   },
+   "gpu_seconds": {
+    "nfcorpus": 5356.252428531647,
+    "scifact": 1430.408088684082,
+    "fiqa": 7191.503212690353
+   },
+   "new_pairs": {
+    "nfcorpus": 126771,
+    "scifact": 35050,
+    "fiqa": 274979
+   },
+   "peak_vram_gb": 1.232421875,
+   "peak_ram_gb": 3.0777549743652344
+  }
+ },
+ "peak_vram_gb": 1.232421875,
+ "peak_ram_gb": 3.0777549743652344,
+ "versions": {
+  "torch": "2.15.0+cu132",
+  "sentence-transformers": "6.3.0",
+  "transformers": "5.24.1",
+  "bm25s": "0.3.17",
+  "PyStemmer": "3.1.0",
+  "datasets": "5.2.0",
+  "pytrec-eval-terrier": "0.5.11",
+  "numpy": "2.5.5",
+  "scipy": "1.18.1",
+  "peft": "0.22.0"
+ }
+}

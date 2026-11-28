@@ -100,6 +100,14 @@ dataset. O pico de VRAM é o do último processo: depois de uma retomada ele cob
 faltavam. A vazão é registrada com o nome da GPU e calculada só com as linhas gravadas com esse
 nome; as linhas anteriores a essa mudança (sem nome de GPU) ficam fora da conta.
 
+Como os rótulos atuais foram feitos: o gte rotulou o NFCorpus e o SciFact na GTX 1650 e o FiQA na
+T4 do Kaggle; o granite rotulou os três na T4. As duas rodadas do Kaggle usaram o commit `67ef80d`
+com um professor por vez (`ENSEMBLE` reduzido a um modelo na linha de comando) e gravaram
+`runs/label_train_gte.json` e `runs/label_train_granite.json`; o primeiro só conta os pares do
+FiQA, porque os outros já estavam no cache. Vazão na T4: gte 44 pares/s no FiQA; granite 24, 25 e
+38 pares/s no NFCorpus, no SciFact e no FiQA, com pico de 1,23 GB de VRAM. As notas do mesmo par
+nas duas placas diferem em até 1,4e-5.
+
 ## Um LoRA generalista, K=1 (fase 3)
 
 ```
