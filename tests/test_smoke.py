@@ -424,3 +424,37 @@ def test_strata():
     assert b[">=0.95"]["n"] == 2 and b[">=0.95"]["help"] == 1.0
     assert b["[0.90,0.95)"] == {"n": 2, "mean_gain": 0.0, "help": 0.5, "hurt": 0.5}
     assert b["[0.80,0.90)"]["n"] == 2 and b["<0.80"]["n"] == 4 and b["<0.80"]["hurt"] == 0.5
+
+
+def test_oracle_targets():
+    from moe_lora.experts import batch_sim, distill_loss, oracle_targets
+
+    # two candidates + padding for a; b has no relevant document; c's relevant doc d4 is outside its candidates
+    s = {"qids": ["a", "b", "c"], "texts": ["ta", "tb", "tc"], "doc_ids": ["d0", "d1", "d2", "d3", "d4"],
+         "idx": torch.tensor([[0, 1, 0], [2, 3, 2], [1, 2, 3]]), "mask": torch.tensor([[True, True, False], [True, True, False], [True, True, True]])}
+    qrels = {"a": {"d1": 2, "d0": 1, "d9": 1}, "b": {"d0": 0}, "c": {"d4": 1, "d1": 0}}  # d9 not in the corpus
+    new, st = oracle_targets(s, qrels)
+    assert new["qids"] == ["a", "c"] and new["texts"] == ["ta", "tc"] and st == {"dropped": 1, "appended": 1, "max_list": 4}
+    p = torch.softmax(new["z"].masked_fill(~new["mask"], float("-inf")), -1)
+    assert torch.allclose(p.sum(1), torch.ones(2))
+    assert torch.allclose(p[0], torch.tensor([1 / 3, 2 / 3, 0, 0])) and torch.allclose(p[1], torch.tensor([0, 0, 0, 1.0]))
+    assert new["idx"].tolist() == [[0, 1, 0, 0], [1, 2, 3, 4]]  # appended positive d4 last, a padded with its first candidate
+    assert new["mask"].tolist() == [[True, True, False, False], [True, True, True, True]]
+    # the loss through these targets is finite, and a random negative that is an appended positive is masked
+    q = torch.nn.functional.normalize(torch.randn(2, 4), dim=-1).requires_grad_()
+    docs_t = torch.nn.functional.normalize(torch.randn(5, 4), dim=-1)
+    sim = batch_sim(q, docs_t, new["idx"], torch.tensor([4]))
+    assert torch.isinf(sim[1, 4]) and torch.isfinite(sim[0, 4])
+    loss = distill_loss(sim, new["z"], 1.0, 0.05, new["mask"])
+    loss.backward()
+    assert torch.isfinite(loss) and torch.isfinite(q.grad).all()
+
+
+def test_smoke_docs():
+    from run import SMOKE_DOCS, _smoke_docs
+
+    idx = torch.tensor([[3, 1, 3], [1, 2, 0]])
+    mask = torch.tensor([[True, True, False], [True, True, True]])
+    assert _smoke_docs(idx, mask) == [3, 1, 2, 0]
+    big = torch.arange(2 * SMOKE_DOCS).reshape(2, SMOKE_DOCS)
+    assert _smoke_docs(big, torch.ones_like(big, dtype=torch.bool)) == list(range(SMOKE_DOCS))

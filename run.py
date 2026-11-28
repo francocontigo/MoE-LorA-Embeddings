@@ -1653,7 +1653,7 @@ def memory_lab(teachers):
     from moe_lora.data import DATASETS, check_leakage, dev_halves, load
     from moe_lora.evaluate import paired_randomization
     from moe_lora.experts import fit_free, memory, prepare, student
-    from moe_lora.index import DENSE_BATCH, DENSE_QUERY_PROMPT, bm25, convex, search, to_run
+    from moe_lora.index import ALPHAS, DENSE_BATCH, DENSE_QUERY_PROMPT, bm25, convex, search, to_run
     from moe_lora.teacher import ENSEMBLE
 
     members = K1_TEACHERS[teachers] or ENSEMBLE
@@ -1685,6 +1685,7 @@ def memory_lab(teachers):
                         "weights over the pick's top k; quintiles per dataset",
                         "jaccard": f"share of dev questions (all dev) with a train question of the pooled log at token Jaccard >= "
                         f"{JACCARD_NEAR} (lowercased whitespace tokens)",
+                        "hybrid_alpha": "see hybrid_alpha.settings",
                         "smoothness": f"per dataset's train log: each question's {SMOOTH_NEIGHBOURS} nearest other questions by base "
                         "cosine (ordered pairs, both directions kept), binned by question cosine in bins of 0.05 from 0.5 to 1.0 "
                         f"(bin index floor((cos - 0.5) / 0.05) clipped to 9; below 0.5 apart); mean cos(residual_i, residual_j); "
@@ -1883,12 +1884,401 @@ def memory_lab(teachers):
                                                  "mean_residual_cos": float((R[ri] * R[rj]).sum(1).mean())}}
         del S
     out["seconds"]["smoothness"] = time.time() - t0
+    _save(out, path)
+
+    # hybrid_alpha: the fusion weight swept (was the scratch alpha_sweep.py / analyze.py)
+    t0 = time.time()
+    k, lam = picks["dense"]["k"], picks["dense"]["lam"]
+
+    def sweep(D, bm, qids, s, qrels, chunk=1000):  # -> {alpha: {qid: hybrid nDCG@10}}
+        r = {a: {} for a in ALPHAS}
+        for c in range(0, len(qids), chunk):
+            d, ids = search(D[c:c + chunk], s["docs"]), qids[c:c + chunk]
+            q = {x: qrels[x] for x in ids}
+            for a in ALPHAS:
+                r[a].update(ndcg10(q, to_run(ids, s["doc_ids"], convex(d, bm[c:c + chunk], a)))[1])
+        return r
+
+    sw = {sp: {"base": {}, "memory": {}} for sp in ["dev", "loo"]}  # [split][arm][name][alpha] = {qid: nDCG@10}
+    for n, s in sets.items():
+        e, q = torch.from_numpy(base[n][0]), torch.from_numpy(base[n][1])
+        sw["dev"]["base"][n] = sweep(base[n][0], s["dev_bm25"], s["dev_qids"], s, s["dev_qrels"])
+        sw["dev"]["memory"][n] = sweep(memory(e, e, keys, res, k, lam).numpy(), s["dev_bm25"], s["dev_qids"], s, s["dev_qrels"])
+        sw["loo"]["base"][n] = sweep(base[n][1], train_bm25[n], s["qids"], s, train_qrels[n])
+        mask = loo_mask(torch.arange(offset[n], offset[n] + len(q)), N)
+        sw["loo"]["memory"][n] = sweep(memory(q, q, keys, res, k, lam, mask=mask).numpy(), train_bm25[n], s["qids"], s, train_qrels[n])
+        del mask
+        print(n, "alpha swept", flush=True)
+    at = lambda sp, arm, al: {n: sw[sp][arm][n][al[n]] for n in DATASETS}  # al {name: alpha}
+    every = lambda a: {n: a for n in DATASETS}
+    m100 = lambda sp, arm, n, a, ids: 100 * mean(sw[sp][arm][n][a][x] for x in ids)
+    best = lambda sp, arm, ids: {n: max(ALPHAS, key=lambda a: m100(sp, arm, n, a, ids[n])) for n in DATASETS}  # first wins ties
+    sel = {n: halves[n]["select"] for n in DATASETS}
+    pick_sel = {arm: best("dev", arm, sel) for arm in ["base", "memory"]}
+    orc_dev = {arm: best("dev", arm, rep) for arm in ["base", "memory"]}
+    orc_loo = {arm: best("loo", arm, all_train) for arm in ["base", "memory"]}
+    ha = out["hybrid_alpha"] = {
+        "settings": {"memory": f"the dense select->report pick (k {k}, lambda {lam}) for every alpha; base = untrained student",
+                     "alphas": ALPHAS, "alpha_choice": "per dataset and per arm, best mean hybrid nDCG@10 on the named questions, "
+                     "first alpha wins ties", "stats": "paired_stats as loo (gain x100, 95% normal CI, sign-flip p; macro weighted)",
+                     "optimistic": "rows marked optimistic pick alpha on the very questions they report (oracle), an upper bound"},
+        "curves": {sp: {arm: {str(a): {h: {**{n: m100(sp, arm, n, a, ids[n]) for n in DATASETS},
+                                           "macro": mean(m100(sp, arm, n, a, ids[n]) for n in DATASETS)} for h, ids in hs.items()}
+                              for a in ALPHAS} for arm in ["base", "memory"]}
+                   for sp, hs in [("dev", {"select": sel, "report": rep}), ("loo", {"all": all_train})]},
+        "a_select_alpha_report": {"alpha": pick_sel, "optimistic": False,
+                                  **paired_stats(at("dev", "memory", pick_sel["memory"]), at("dev", "base", pick_sel["base"]), rep)},
+        "b_loo_at_dev_select_alpha": {"alpha": pick_sel, "optimistic": False,
+                                      **paired_stats(at("loo", "memory", pick_sel["memory"]), at("loo", "base", pick_sel["base"]), all_train)},
+        "c_shared_alpha": {str(a): {"report": paired_stats(at("dev", "memory", every(a)), at("dev", "base", every(a)), rep),
+                                    "loo": paired_stats(at("loo", "memory", every(a)), at("loo", "base", every(a)), all_train)}
+                           for a in ALPHAS},
+        "oracle_report_alpha": {"alpha": orc_dev, "optimistic": True,
+                                **paired_stats(at("dev", "memory", orc_dev["memory"]), at("dev", "base", orc_dev["base"]), rep)},
+        "oracle_loo_alpha": {"alpha": orc_loo, "optimistic": True,
+                             **paired_stats(at("loo", "memory", orc_loo["memory"]), at("loo", "base", orc_loo["base"]), all_train)}}
+    # the sweep at the deployed alpha must give the loo hybrid numbers when both picks are the same configuration
+    ha["check_loo_hybrid_max_abs_diff"] = (max(abs(sw["loo"][arm][n][alpha[n]][x] - loo_pq["hybrid"][arm][n][x]) for arm in ["base", "memory"]
+                                               for n in DATASETS for x in sets[n]["qids"]) if picks["hybrid"] == picks["dense"] else None)
+    out["seconds"]["hybrid_alpha"] = time.time() - t0
+    for key in ["a_select_alpha_report", "b_loo_at_dev_select_alpha", "oracle_report_alpha", "oracle_loo_alpha"]:
+        r = ha[key]
+        print("hybrid_alpha", key, "optimistic" if r["optimistic"] else "", r["alpha"], {c: round(r[c]["gain"], 3) for c in [*DATASETS, "macro"]},
+              "CI", [round(x, 3) for x in r["macro"]["ci95"]], "p", round(r["macro"]["p"], 4), flush=True)
+    for a, r in ha["c_shared_alpha"].items():
+        print("hybrid_alpha shared", a, {sp: (round(r[sp]["macro"]["gain"], 3), [round(x, 3) for x in r[sp]["macro"]["ci95"]]) for sp in r}, flush=True)
+    print("hybrid_alpha check vs loo hybrid", ha["check_loo_hybrid_max_abs_diff"], flush=True)
     out["seconds"]["total"] = time.time() - start
     out["versions"] = {lib: version(lib) for lib in LIBS}
     _save(out, path)
     peak_memory()
     print("smoothness", {n: {"neighbours": v["neighbour_pairs"], "random": v["random_pairs"]} for n, v in out["smoothness"].items()})
     print(f"peak RAM {out['peak_ram_gb']:.2f} GB, {out['seconds']['total'] / 60:.1f} min")
+
+
+# Controls for the phase 3b negative (signal, recipe or scale?): flagged diagnostics, two of them break the premise
+CONTROL_LRS = (1e-4, 3e-4, 1e-3)
+CONTROL_EPOCHS = 4  # lora-supervised and lora-k1-base: dev after every epoch up to this many
+BT_GRID = [{"lr": lr} for lr in (2e-5, 5e-5)]
+BT_EPOCHS = 3
+BT_TAU = 0.05
+BT_DOC_LEN = 256  # both-towers training only (evaluation encodes at MAX_LENGTH): 512-token documents with gradients do not fit 2 GB
+SMOKE_QUESTIONS, SMOKE_DOCS = 64, 500  # --smoke: train questions and encoded documents per dataset
+
+
+def _grid_seeds(out, path, grid, epochs, make, fit, evalpq, halves, base_pq, seeds=K1_SEEDS):
+    """Shared by the controls: grid at seed 0 with dense dev after every epoch, the select->report
+    pick of two_way (vs base_pq), then seeds at that pick. make(seed) -> model; fit(model, cfg,
+    epochs) yields (epoch, mean loss); evalpq(model) -> {name: {qid: dense nDCG@10}} on all of dev.
+    Saves after every grid point and seed. Returns the seed-mean per-query values of the pick."""
+    from statistics import mean, stdev
+
+    pq, configs, sec = {}, {}, out["seconds"]
+    out["grid"] = []
+    sec["fit_epochs"], sec["evals"] = [], []
+
+    def timed(gen):  # fit() epochs with their wall seconds
+        t = time.time()
+        for e, loss in gen:
+            sec["fit_epochs"].append(time.time() - t)
+            yield e, loss
+            t = time.time()
+
+    def ev(model):
+        t = time.time()
+        r = evalpq(model)
+        sec["evals"].append(time.time() - t)
+        return r
+
+    for cfg in grid:
+        model = None  # lets make() free the previous one
+        model = make(0)
+        hist = []
+        for e, loss in timed(fit(model, cfg, epochs)):
+            key = "_".join(f"{k}{v}" for k, v in cfg.items()) + f"_ep{e}"
+            configs[key], pq[key] = (cfg, e), ev(model)
+            hist.append({"epoch": e, "loss": loss})
+        out["grid"].append({**cfg, "epochs": hist})
+        out["two_way"] = two_way(pq, halves, ref=base_pq)
+        print(cfg, [(h["epoch"], round(h["loss"], 4)) for h in hist], "select macro",
+              [round(g["select"]["macro"], 2) for k, g in out["two_way"]["grid"].items() if configs[k][0] == cfg], flush=True)
+        _save(out, path)
+    _print_two_way("grid seed 0", out["two_way"])
+    cfg, ep = configs[out["two_way"]["select->report"]["pick"]]
+    out["pick"] = {**cfg, "epochs": ep}
+    runs, out["seeds"] = {}, []
+    for seed in seeds:
+        model = None
+        model = make(seed)
+        out["seeds"].append({"seed": seed, "loss": [loss for _, loss in timed(fit(model, cfg, ep))]})
+        runs[f"seed{seed}"] = ev(model)
+        out["seeds"][-1].update(two_way({"s": runs[f"seed{seed}"]}, halves)["grid"]["s"])  # survives a budget stop
+        _save(out, path)
+    model = None
+    by_seed = two_way(runs, halves)["grid"]
+    out["seed_std"] = {h: {c: stdev(v[h][c] for v in by_seed.values()) if len(runs) > 1 else None for c in next(iter(by_seed.values()))[h]}
+                       for h in ["select", "report"]}
+    avg = {n: {q: mean(p[n][q] for p in runs.values()) for q in base_pq[n]} for n in base_pq}
+    out["per_query_dense_seed_mean"] = {"base": base_pq, "pick": avg}
+    # one configuration: select->report is the seed mean on report, report->select on select (fair only if the grid's
+    # report->select pick is the same configuration, recorded in same_pick_both_ways)
+    out["seed_mean"] = two_way({"pick": avg}, halves, ref=base_pq)
+    out["same_pick_both_ways"] = out["two_way"]["select->report"]["pick"] == out["two_way"]["report->select"]["pick"]
+    _print_two_way("seed mean", out["seed_mean"])
+    print("seed std", {h: {c: round(v, 2) for c, v in r.items() if v is not None} for h, r in out["seed_std"].items()}, flush=True)
+    return avg
+
+
+def _control_out(breaks, settings):
+    return {"git_commit": _git("rev-parse", "HEAD"), "git_dirty": bool(_git("status", "--porcelain", "-uall", "--", ".", ":!runs")),
+            "breaks_premise": breaks, "settings": {"breaks_premise": breaks, "halves": "data.dev_halves", "selection": "two_way over "
+            "(config, epoch) at seed 0 on dense dev nDCG@10, select->report pick (first wins ties); then K1_SEEDS at that pick",
+            "report": "seed_mean: two_way of the seed-mean per-query values vs base (delta, paired sign-flip p per dataset and "
+            "macro-weighted); seed_std: sample std over seeds of the half means", **settings},
+            "queries_train": {}, "halves": {}, "seconds": {}}
+
+
+def _reference_3b(halves, avg):
+    """bge-small base and label-free k1 (ensemble) on the report half, read from runs/lora_3b_ensemble.json, and the
+    control's seed mean vs that k1 (paired, report half)."""
+    with open("runs/lora_3b_ensemble.json") as f:
+        j = json.load(f)
+    k1 = j["per_query_dense_seed_mean"]["k1"]
+    return {"source": "runs/lora_3b_ensemble.json report half, seed mean", "base_bge_small": {c: v["mean"] for c, v in j["report"]["base"].items()},
+            "k1_label_free": {c: v["mean"] for c, v in j["report"]["k1"].items()},
+            "this_vs_k1": two_way({"pick": avg}, halves, ref=k1)["select->report"]}
+
+
+def lora_supervised():
+    """Node A7 (breaks the label-free premise: reads TRAIN qrels to train): the phase 3 LoRA, training
+    loop and data path, with the target replaced by the oracle (experts.oracle_targets: grades of the
+    train qrels over the candidates, missing relevant documents appended). Dev only."""
+    cap_vram()
+    from moe_lora.data import DATASETS, check_leakage, dev_halves, load
+    from moe_lora.experts import BATCH, LORA, T, WARMUP, dev_eval, oracle_targets, prepare, student, train
+    from moe_lora.teacher import ENSEMBLE
+
+    grid = [{"lr": lr, "tau": 0.05, "n_neg": 256} for lr in CONTROL_LRS]
+    path = "runs/lora_supervised.json"
+    start = t0 = time.time()
+    out = _control_out("TRAIN qrels read to train: the target is the oracle grade distribution, not teacher scores", {
+        "target": "experts.oracle_targets: per train question, p = grade / sum of grades over its relevant documents (grade > 0) "
+        "among its prepare() candidates plus every relevant document missing from them (appended), 0 elsewhere; questions "
+        "without a relevant document dropped", "data": "prepare() exactly as phase 3 (ensemble cache read for the candidate "
+        "lists), z / idx / mask replaced", "training": f"experts.train, batch {BATCH}, warmup {WARMUP}, teacher T {T}, seed 0 grid"})
+    out.update(lora=LORA, grid_space=grid, epochs_max=CONTROL_EPOCHS, seeds=K1_SEEDS, dropped_no_relevant={}, appended_relevant={}, max_list={})
+    sets, halves = {}, {}
+    for name in DATASETS:
+        d = load(name)
+        check_leakage(d["queries"], d["qrels"])
+        s = sets[name] = prepare(d, name, list(d["qrels"]["train"]), ENSEMBLE, f"{name}-train")
+        new, st = oracle_targets(s, d["qrels"]["train"])
+        s.update(new)
+        halves[name] = dev_halves(name, s["dev_qids"])
+        out["queries_train"][name], out["halves"][name] = len(s["texts"]), {h: len(q) for h, q in halves[name].items()}
+        out["dropped_no_relevant"][name], out["appended_relevant"][name], out["max_list"][name] = st["dropped"], st["appended"], st["max_list"]
+        print(name, "ready", st, flush=True)
+    del d
+    peak_memory()
+    out["seconds"]["prepare"] = time.time() - t0
+
+    evalpq = lambda m: dev_eval(m, sets, hybrid=False)["per_query"]
+    base = evalpq(student(0))
+    avg = _grid_seeds(out, path, grid, CONTROL_EPOCHS, student, lambda m, cfg, ep: train(m, sets, epochs=ep, **cfg), evalpq, halves, base)
+    out["reference"] = _reference_3b(halves, avg)
+    out["seconds"]["total"] = time.time() - start
+    out["versions"] = {lib: version(lib) for lib in LIBS}
+    _save(out, path)
+    peak_memory()
+    print("reference", out["reference"])
+    print(f"peak RAM {out['peak_ram_gb']:.2f} GB, {out['seconds']['total'] / 60:.1f} min")
+
+
+def _smoke_docs(idx, mask):
+    """--smoke: the first SMOKE_DOCS distinct candidate documents (question order, then rank)."""
+    return list(dict.fromkeys(i for row, m in zip(idx.tolist(), mask.tolist()) for i, ok in zip(row, m) if ok))[:SMOKE_DOCS]
+
+
+def lora_k1_base(smoke=False):
+    """Node B1 (scale): the phase 3 label-free recipe (ensemble teacher scores already cached over the
+    bge-small hybrid candidates) on bge-base: its own document embeddings, LoRA as phase 3, lr grid at
+    the phase 3 pick's tau and n_neg. Dev only. smoke: SMOKE_QUESTIONS train questions per dataset,
+    the first grid point, 1 epoch, 1 seed, only SMOKE_DOCS documents encoded (the rest zero rows,
+    never cached): numbers meaningless, it only checks that the command runs."""
+    cap_vram()
+    import numpy as np
+    import torch
+
+    from moe_lora.data import DATASETS, check_leakage, dev_halves, load
+    from moe_lora.evaluate import DEVICE
+    from moe_lora.experts import BATCH, LORA, dev_eval, prepare, student, train
+    from moe_lora.index import doc_embeddings
+    from moe_lora.teacher import ENSEMBLE
+
+    with open("runs/lora_k1_ensemble.json") as f:
+        k1 = json.load(f)["pick"]
+    grid = [{"lr": lr, "tau": k1["tau"], "n_neg": k1["n_neg"]} for lr in CONTROL_LRS]
+    epochs, seeds = (1, K1_SEEDS[:1]) if smoke else (CONTROL_EPOCHS, K1_SEEDS)
+    grid = grid[:1] if smoke else grid
+    path = "cache/lora_k1_base_smoke.json" if smoke else "runs/lora_k1_base.json"  # smoke numbers never reach runs/
+    start = t0 = time.time()
+    out = _control_out(False, {"premise_note": "label-free, as phase 3; changes the encoder: bge-base instead of bge-small",
+        "encoder": f"{BGE_BASE} at {BGE_BASE_REVISION}, its own document embeddings (index.doc_embeddings, cached)",
+        "teacher": "ensemble z-scores over the bge-small hybrid top-50 (the existing cache, no new pair scored)",
+        "training": f"experts.train, LoRA {LORA}, batch {BATCH}, tau and n_neg of the phase 3 ensemble pick {k1}"})
+    out.update(smoke=smoke, grid_space=grid, epochs_max=epochs, seeds=seeds, batch=BATCH)
+    sets, halves = {}, {}
+    for name in DATASETS:
+        d = load(name)
+        check_leakage(d["queries"], d["qrels"])
+        qids = list(d["qrels"]["train"])[:SMOKE_QUESTIONS] if smoke else list(d["qrels"]["train"])
+        s = sets[name] = prepare(d, name, qids, ENSEMBLE, f"{name}-train")
+        t = time.time()
+        if smoke:
+            sub = _smoke_docs(s["idx"], s["mask"])
+            docs = np.zeros((len(d["docs"]), 768), np.float32)
+            docs[sub] = doc_embeddings(BGE_BASE, BGE_BASE_REVISION, name, [d["docs"][i] for i in sub], cache=False)
+            s["pool"] = torch.tensor(sub, device=DEVICE)
+        else:
+            docs = doc_embeddings(BGE_BASE, BGE_BASE_REVISION, name, d["docs"])
+        out["seconds"].setdefault("doc_embeddings", {})[name] = time.time() - t
+        s["docs"], s["docs_t"] = docs, torch.from_numpy(docs).to(DEVICE)
+        halves[name] = dev_halves(name, s["dev_qids"])
+        out["queries_train"][name], out["halves"][name] = len(s["texts"]), {h: len(q) for h, q in halves[name].items()}
+        print(name, "ready", docs.shape, flush=True)
+    del d
+    peak_memory()
+    out["seconds"]["prepare"] = time.time() - t0
+
+    make = lambda seed: student(seed, model=BGE_BASE, revision=BGE_BASE_REVISION)
+    evalpq = lambda m: dev_eval(m, sets, hybrid=False)["per_query"]
+    base = evalpq(make(0))  # untrained adapter: bge-base itself
+    avg = _grid_seeds(out, path, grid, epochs, make, lambda m, cfg, ep: train(m, sets, epochs=ep, **cfg), evalpq, halves, base, seeds)
+    out["reference"] = _reference_3b(halves, avg)
+    out["seconds"]["total"] = time.time() - start
+    out["versions"] = {lib: version(lib) for lib in LIBS}
+    _save(out, path)
+    peak_memory()
+    print("reference", out["reference"])
+    print(f"peak VRAM {out['peak_vram_gb']:.2f} GB, peak RAM {out['peak_ram_gb']:.2f} GB, {out['seconds']['total'] / 60:.1f} min")
+
+
+def both_towers(smoke=False):
+    """Node B3, the labelled reference that also breaks the frozen index: full fine-tune of bge-small
+    (one shared encoder for questions and documents, no LoRA) on the train qrels, InfoNCE at BT_TAU
+    over in-batch positives and one hard negative per question (a non-relevant document of its hybrid
+    top-50); the corpus is re-encoded for every dev evaluation (never cached). Dev only. smoke: as
+    lora_k1_base, with the corpus cut to SMOKE_DOCS documents (dev-relevant first) for every encoding."""
+    cap_vram()
+    import random
+
+    import numpy as np
+    import torch
+    import torch.nn.functional as F
+    from sentence_transformers.util import batch_to_device
+
+    from moe_lora.data import DATASETS, check_leakage, dev_halves, load
+    from moe_lora.evaluate import DEVICE
+    from moe_lora.experts import BATCH, WARMUP, embed, student
+    from moe_lora.index import DENSE_BATCH, DENSE_MODEL, DENSE_QUERY_PROMPT, DENSE_REVISION, MAX_LENGTH, cache_path, search, to_run
+    from moe_lora.teacher import candidates
+
+    # ponytail: one seed at the pick to fit the 3 h Kaggle budget (reference control); seed noise borrowed from A7
+    epochs, seeds = (1, K1_SEEDS[:1]) if smoke else (BT_EPOCHS, K1_SEEDS[:1])
+    grid = BT_GRID[:1] if smoke else BT_GRID
+    path = "cache/both_towers_smoke.json" if smoke else "runs/both_towers.json"  # smoke numbers never reach runs/
+    start = t0 = time.time()
+    out = _control_out("train qrels and re-indexing", {
+        "model": f"{DENSE_MODEL} full fine-tune (both towers, shared weights, no LoRA), fp32, gradient checkpointing, backbone dropout on",
+        "loss": f"InfoNCE at tau {BT_TAU}: each question against the batch's positives (one relevant document drawn per question) "
+        "and hard negatives (one non-relevant document of its hybrid top-50 drawn per question, none if all 50 are relevant); "
+        "documents relevant to the question other than its own positive column are masked",
+        "optimizer": f"AdamW, weight decay 0, linear warmup over {WARMUP} of the first epoch, then constant; batch {BATCH} "
+        "questions of one dataset", "doc_length": f"training documents truncated to {BT_DOC_LEN} tokens; evaluation at {MAX_LENGTH}",
+        "evaluation": "every dev evaluation re-encodes the corpus with the current model (no cache written)"})
+    out.update(smoke=smoke, grid_space=grid, epochs_max=epochs, seeds=seeds, dropped_no_relevant={}, checks={})
+    data, ev_sets, halves = {}, {}, {}
+    for name in DATASETS:
+        d = load(name)
+        check_leakage(d["queries"], d["qrels"])
+        pos = {doc: i for i, doc in enumerate(d["doc_ids"])}
+        qrels = d["qrels"]["train"]
+        rel = {q: {pos[doc] for doc, g in r.items() if g > 0 and doc in pos} for q, r in qrels.items()}
+        qids = [q for q in qrels if rel[q]]
+        out["dropped_no_relevant"][name] = len(qrels) - len(qids)
+        qids = qids[:SMOKE_QUESTIONS] if smoke else qids
+        _, cands = candidates(d, name, qids)
+        data[name] = {"texts": [d["queries"][q] for q in qids], "rel": [rel[q] for q in qids], "pos": [sorted(rel[q]) for q in qids],
+                      "neg": [[pos[doc] for doc in cands[q] if pos[doc] not in rel[q]] for q in qids], "docs": d["docs"]}
+        dev = list(d["qrels"]["dev"])
+        keep = list(range(len(d["docs"])))
+        if smoke:
+            dev_rel = {pos[doc] for q in dev for doc in d["qrels"]["dev"][q] if doc in pos}
+            keep = sorted(sorted(dev_rel)[:SMOKE_DOCS] + [i for i in keep if i not in dev_rel][:max(0, SMOKE_DOCS - len(dev_rel))])
+        ev_sets[name] = {"docs": [d["docs"][i] for i in keep], "doc_ids": [d["doc_ids"][i] for i in keep], "dev_qids": dev,
+                         "dev_texts": [d["queries"][q] for q in dev], "dev_qrels": d["qrels"]["dev"],
+                         "cache": None if smoke else cache_path(DENSE_MODEL, DENSE_REVISION, name, d["docs"], "npy")}
+        halves[name] = dev_halves(name, dev)
+        out["queries_train"][name], out["halves"][name] = len(qids), {h: len(q) for h, q in halves[name].items()}
+        print(name, "ready", len(qids), "train questions,", len(keep), "documents", flush=True)
+    del d
+    peak_memory()
+    out["seconds"]["prepare"] = time.time() - t0
+
+    def make(seed):
+        model = student(seed, lora=None)
+        model[0].auto_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        return model
+
+    def fit(model, cfg, n_epochs):
+        opt = torch.optim.AdamW(model.parameters(), lr=cfg["lr"], weight_decay=0.0)
+        warm = max(1, math.ceil(WARMUP * sum(math.ceil(len(s["texts"]) / BATCH) for s in data.values())))
+        step = 0
+        for epoch in range(1, n_epochs + 1):
+            batches = [(n, b.tolist()) for n, s in data.items() for b in torch.randperm(len(s["texts"])).split(BATCH)]
+            random.shuffle(batches)
+            model.train()
+            total = 0.0
+            for n, b in batches:
+                step += 1
+                for g in opt.param_groups:
+                    g["lr"] = cfg["lr"] * min(1.0, step / warm)
+                s = data[n]
+                cols = [random.choice(s["pos"][i]) for i in b] + [random.choice(s["neg"][i]) for i in b if s["neg"][i]]
+                q = embed(model, [s["texts"][i] for i in b])
+                model.max_seq_length = BT_DOC_LEN
+                D = F.normalize(model(batch_to_device(model.preprocess([s["docs"][j] for j in cols]), DEVICE))["sentence_embedding"], dim=-1)
+                model.max_seq_length = MAX_LENGTH
+                # a column relevant to the question is a false negative unless it is the question's own positive column
+                fn = torch.tensor([[j in s["rel"][i] and c != r for c, j in enumerate(cols)] for r, i in enumerate(b)], device=DEVICE)
+                loss = F.cross_entropy((q @ D.T / BT_TAU).masked_fill(fn, float("-inf")), torch.arange(len(b), device=DEVICE))
+                opt.zero_grad()
+                loss.backward()
+                opt.step()
+                total += loss.item()
+            yield epoch, total / len(batches)
+
+    def evalpq(model):
+        model.eval()
+        out_pq = {}
+        for n, s in ev_sets.items():
+            t = time.time()
+            docs = model.encode(s["docs"], batch_size=DENSE_BATCH, normalize_embeddings=True, convert_to_numpy=True)
+            out["seconds"].setdefault("reencode", []).append({"dataset": n, "docs": len(s["docs"]), "seconds": time.time() - t})
+            q = model.encode(s["dev_texts"], prompt=DENSE_QUERY_PROMPT, batch_size=DENSE_BATCH, normalize_embeddings=True, convert_to_numpy=True)
+            out_pq[n] = ndcg10(s["dev_qrels"], to_run(s["dev_qids"], s["doc_ids"], search(q, docs)))[1]
+            if s["cache"] is not None and n not in out["checks"]:  # the first evaluation is base: it must match the cached index
+                out["checks"][n] = {"base_vs_cache_max_abs_diff": float(np.abs(docs - np.load(s["cache"])).max())}
+        return out_pq
+
+    base = evalpq(make(0))
+    avg = _grid_seeds(out, path, grid, epochs, make, fit, evalpq, halves, base, seeds)
+    out["reference"] = _reference_3b(halves, avg)
+    out["seconds"]["total"] = time.time() - start
+    out["versions"] = {lib: version(lib) for lib in LIBS}
+    _save(out, path)
+    peak_memory()
+    print(f"peak VRAM {out['peak_vram_gb']:.2f} GB, peak RAM {out['peak_ram_gb']:.2f} GB, {out['seconds']['total'] / 60:.1f} min")
 
 
 def label_free(points, members):
@@ -1936,12 +2326,18 @@ def _sha256(path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=["baselines", "teacher-dev", "label-train", "lora-k1", "drift", "fusion-dev", "lora-3b",
-                                            "memory-moe", "free-ceiling", "fit-diag", "query-baselines", "twostage-scaled", "cpu-timing", "memory-lab"])
+                                            "memory-moe", "free-ceiling", "fit-diag", "query-baselines", "twostage-scaled", "cpu-timing", "memory-lab",
+                                            "lora-supervised", "lora-k1-base", "both-towers"])
     parser.add_argument("--teachers", choices=list(K1_TEACHERS), default="ensemble",
                         help="lora-k1, drift, lora-3b, memory-moe, free-ceiling, fit-diag, twostage-scaled and memory-lab only")
+    parser.add_argument("--smoke", action="store_true", help="lora-k1-base and both-towers only: a crash check on a small subsample")
     args = parser.parse_args()
+    if args.smoke and args.command not in ["lora-k1-base", "both-towers"]:
+        parser.error("--smoke is for lora-k1-base and both-towers only")
     {"baselines": baselines, "teacher-dev": teacher_dev, "label-train": label_train, "fusion-dev": fusion_dev,
      "lora-k1": lambda: lora_k1(args.teachers), "drift": lambda: drift(args.teachers), "lora-3b": lambda: lora_3b(args.teachers),
      "memory-moe": lambda: memory_moe(args.teachers), "free-ceiling": lambda: free_ceiling(args.teachers),
      "fit-diag": lambda: fit_diag(args.teachers), "query-baselines": query_baselines,
-     "twostage-scaled": lambda: twostage_scaled(args.teachers), "cpu-timing": cpu_timing, "memory-lab": lambda: memory_lab(args.teachers)}[args.command]()
+     "twostage-scaled": lambda: twostage_scaled(args.teachers), "cpu-timing": cpu_timing, "memory-lab": lambda: memory_lab(args.teachers),
+     "lora-supervised": lora_supervised, "lora-k1-base": lambda: lora_k1_base(args.smoke),
+     "both-towers": lambda: both_towers(args.smoke)}[args.command]()

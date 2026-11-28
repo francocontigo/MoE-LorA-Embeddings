@@ -92,10 +92,11 @@ def judge_qrels(z):
     return {q: {doc: max(0, int(round(v))) for doc, v in r.items()} for q, r in z.items()}
 
 
-def student(seed, lora=LORA):
+def student(seed, lora=LORA, model=DENSE_MODEL, revision=DENSE_REVISION):
     """bge-small in fp32 with a fresh LoRA (B = 0, so it starts as the base model). Seeds python,
     numpy and torch first, so the seed also fixes the LoRA init, batch order and negatives.
-    lora: the LoraConfig arguments (phase 3b capacity arm: LORA_3B)."""
+    lora: the LoraConfig arguments (phase 3b capacity arm: LORA_3B); None: no adapter, every
+    weight trainable (both-towers). model, revision: another encoder (lora-k1-base: bge-base)."""
     from sentence_transformers import SentenceTransformer
 
     # a previous student sits in a reference cycle, so only gc frees it, and only if the caller
@@ -105,10 +106,43 @@ def student(seed, lora=LORA):
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
-    model = SentenceTransformer(DENSE_MODEL, revision=DENSE_REVISION, device=DEVICE)
+    model = SentenceTransformer(model, revision=revision, device=DEVICE)
     model.max_seq_length = MAX_LENGTH
-    model.add_adapter(LoraConfig(**lora))  # PEFT freezes everything but the LoRA weights
+    if lora is not None:
+        model.add_adapter(LoraConfig(**lora))  # PEFT freezes everything but the LoRA weights
     return model
+
+
+def oracle_targets(s, qrels):
+    """Supervised control (node A7, breaks the label-free premise: reads TRAIN qrels): the train
+    targets of a prepare() set rebuilt from teacher.oracle instead of the teacher scores. Each
+    question's list = its candidates (padding dropped) + its relevant documents (grade > 0, in the
+    corpus) missing from them, appended; target probability = grade / sum of grades over the
+    relevant ones, 0 for the rest (z = log p, -inf where p = 0: still in the student softmax, and
+    never drawn as a random negative since batch_sim masks own candidates). Padding as prepare().
+    Questions with no relevant document are dropped. Returns the keys qids, texts, idx, z, mask
+    to update s with, and stats {"dropped", "appended", "max_list"}."""
+    from moe_lora.teacher import oracle
+
+    pos = {doc: i for i, doc in enumerate(s["doc_ids"])}
+    cands, appended = {}, 0
+    for i, q in enumerate(s["qids"]):
+        c = [s["doc_ids"][j] for j in s["idx"][i][s["mask"][i]].tolist()]
+        extra = [doc for doc, g in qrels.get(q, {}).items() if g > 0 and doc in pos and doc not in set(c)]
+        appended += len(extra)
+        cands[q] = c + extra
+    graded = oracle(cands, qrels)
+    keep = [i for i, q in enumerate(s["qids"]) if sum(v for v in graded[q].values() if v > 0) > 0]
+    qids = [s["qids"][i] for i in keep]
+    k = max(len(cands[q]) for q in qids)
+    pad = lambda q: k - len(cands[q])
+    logp = lambda r: [math.log(v / sum(x for x in r.values() if x > 0)) if v > 0 else float("-inf") for v in r.values()]
+    dev = s["idx"].device
+    return ({"qids": qids, "texts": [s["texts"][i] for i in keep],
+             "idx": torch.tensor([[pos[doc] for doc in cands[q]] + [pos[cands[q][0]]] * pad(q) for q in qids], device=dev),
+             "z": torch.tensor([logp(graded[q]) + [0.0] * pad(q) for q in qids], dtype=torch.float32, device=dev),
+             "mask": torch.tensor([[True] * len(cands[q]) + [False] * pad(q) for q in qids], device=dev)},
+            {"dropped": len(s["qids"]) - len(qids), "appended": appended, "max_list": k})
 
 
 def scale_lora(model, lam):

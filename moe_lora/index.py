@@ -61,6 +61,27 @@ def dense(docs, queries, cache_name, k=TOP_K):
     return search(q, d, k)
 
 
+def doc_embeddings(model_name, revision, cache_name, docs, cache=True):
+    """Normalized fp32 document embeddings of another encoder (lora-k1-base: bge-base), cached as
+    dense() caches bge-small's (cache_path keyed by model, revision, max length and texts).
+    cache=False: neither read nor written (smoke subsamples)."""
+    from sentence_transformers import SentenceTransformer
+
+    path = cache_path(model_name, revision, cache_name, docs, "npy")
+    if cache and os.path.exists(path):
+        d = np.load(path)
+        assert d.shape[0] == len(docs), f"stale cache {path}"
+        return d
+    model = SentenceTransformer(model_name, revision=revision, device=DEVICE)
+    model.max_seq_length = MAX_LENGTH
+    d = model.encode(docs, batch_size=DENSE_BATCH, normalize_embeddings=True, convert_to_numpy=True)
+    del model
+    torch.cuda.empty_cache()
+    if cache:
+        np.save(path, d)
+    return d
+
+
 def search(q, d, k=TOP_K):
     """Top-k documents by dot product of query embeddings q with document embeddings d (numpy)."""
     return [r for s in range(0, len(q), QUERY_CHUNK) for r in _top_k(q[s:s + QUERY_CHUNK] @ d.T, k)]
