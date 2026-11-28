@@ -228,15 +228,17 @@ def dev_eval(model, sets, hybrid=True):
     return out
 
 
-def fit_free(q0, s, lr=3e-3, steps=60, tau=0.05, n_neg=256, seed=0, chunk=512):
+def fit_free(q0, s, lr=3e-3, steps=60, tau=0.05, n_neg=256, seed=0, chunk=512, at=None):
     """Per-question targets (stage 1 of the two-stage arm, EmbedDistill style): one free query
     vector per training question of s, started from its base embedding (q0, numpy, rows in the
     order of s["texts"]) and fitted with Adam to the phase 3 loss over its candidates (teacher z,
     T, padding masked), with n_neg random negatives from s["pool"] per step (masked if one of the
     question's own candidates). Returns (unit vectors, numpy) and the size-weighted mean loss at
-    the first and at the last step."""
+    the first and at the last step. at: optional list of step counts (1..steps); then also returns
+    {step: unit vectors after that many Adam steps}."""
     g = torch.Generator(device=DEVICE).manual_seed(seed)
     out, start, end = [], 0.0, 0.0
+    snaps = {a: [] for a in at or []}
     for c in range(0, len(q0), chunk):  # ponytail: chunks of questions share one Adam and one draw of negatives
         Q = torch.tensor(q0[c:c + chunk], device=DEVICE, requires_grad=True)
         idx, z, mask = s["idx"][c:c + chunk], s["z"][c:c + chunk], s["mask"][c:c + chunk]
@@ -249,9 +251,26 @@ def fit_free(q0, s, lr=3e-3, steps=60, tau=0.05, n_neg=256, seed=0, chunk=512):
             opt.step()
             if step == 0:
                 start += loss.item() * len(Q)
+            if step + 1 in snaps:
+                snaps[step + 1].append(F.normalize(Q, dim=-1).detach().cpu().numpy())
         end += loss.item() * len(Q)
         out.append(F.normalize(Q, dim=-1).detach().cpu().numpy())
-    return np.concatenate(out), {"start": start / len(q0), "end": end / len(q0)}
+    res = np.concatenate(out), {"start": start / len(q0), "end": end / len(q0)}
+    return res if at is None else (*res, {a: np.concatenate(v) for a, v in snaps.items()})
+
+
+def rocchio(q, docs, k, a):
+    """Vector pseudo-relevance feedback (Rocchio, Li et al. 2108.11044): a * q + (1 - a) * mean of
+    the top-k document embeddings of q by dot product, re-normalized. numpy, rows are queries."""
+    top = np.argpartition(-(q @ docs.T), k - 1, axis=1)[:, :k]  # the set only: order does not change the mean
+    new = a * q + (1 - a) * docs[top].mean(1)
+    return new / np.linalg.norm(new, axis=1, keepdims=True)
+
+
+def csls_hub(docs, bank, k=10, chunk=4096):
+    """Hubness of each document (CSLS / querybank normalisation style): mean of its top-k cosines to
+    a bank of question embeddings. Score with q . d - g * hub(d). numpy, unit rows."""
+    return np.concatenate([np.partition(docs[c:c + chunk] @ bank.T, -k, axis=1)[:, -k:].mean(1) for c in range(0, len(docs), chunk)])
 
 
 def memory(e, q, keys, res, k, lam, temp=0.05, mask=None):

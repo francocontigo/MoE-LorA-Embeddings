@@ -321,3 +321,51 @@ def test_stratified_subset():
         assert np.array_equal(rows, stratified_subset(groups, frac, seed=1))  # deterministic
     assert not np.array_equal(stratified_subset(groups, 0.5, 1), stratified_subset(groups, 0.5, 2))
     assert np.array_equal(stratified_subset(groups, 1.0, 3), np.arange(147))
+
+
+def test_fit_free_snapshots():
+    import numpy as np
+
+    from moe_lora.experts import fit_free
+
+    torch.manual_seed(0)
+    norm = lambda x: torch.nn.functional.normalize(x, dim=-1)
+    docs_t = norm(torch.randn(30, 8))
+    s = {"docs_t": docs_t, "pool": torch.arange(30), "idx": torch.randint(30, (5, 4)), "z": torch.randn(5, 4),
+         "mask": torch.tensor([[True] * 4] * 4 + [[True, True, False, False]])}
+    q0 = norm(torch.randn(5, 8)).numpy()
+    ref, loss = fit_free(q0, s, steps=10, n_neg=6, chunk=3)
+    v, loss2, snaps = fit_free(q0, s, steps=10, n_neg=6, chunk=3, at=[1, 4, 10])
+    assert np.array_equal(v, ref) and loss2 == loss and np.array_equal(snaps[10], ref)  # same seed: same fit
+    assert snaps[1].shape == q0.shape and not np.allclose(snaps[1], snaps[4])
+
+
+def test_two_way():
+    from run import two_way
+
+    halves = {"a": {"select": ["1", "2"], "report": ["3", "4"]}, "b": {"select": ["5"], "report": ["6"]}}
+    mk = lambda v: {"a": dict(zip("1234", v[:4])), "b": dict(zip("56", v[4:]))}
+    pq = {"x": mk([1, 1, 0, 0, 1, 0]), "y": mk([0, 0, 1, 1, 0, 1]), "z": mk([1, 1, 0, 0, 1, 0])}  # z ties x
+    base = mk([0.5] * 6)
+    out = two_way(pq, halves, ref=base)
+    assert out["select->report"]["pick"] == "x" and out["report->select"]["pick"] == "y"  # first wins the x/z tie
+    r = out["select->report"]
+    assert r["picked_on"]["macro"] == 100 and r["reported"] == {"a": 0.0, "b": 0.0, "macro": 0.0}
+    assert r["delta"]["macro"] == -50 and out["report->select"]["reported"]["macro"] == 0.0
+    assert 0 < r["p"]["macro"] <= 1 and set(r["p"]) == {"a", "b", "macro"}
+    assert "ref" not in two_way(pq, halves)["select->report"]
+
+
+def test_rocchio_csls():
+    import numpy as np
+
+    from moe_lora.experts import csls_hub, rocchio
+
+    docs = np.eye(3, dtype=np.float32)
+    q = np.array([[0.8, 0.6, 0.0]], dtype=np.float32)
+    assert np.allclose(rocchio(q, docs, k=1, a=1.0), q)  # a = 1: unchanged
+    assert np.allclose(rocchio(q, docs, k=1, a=0.0), [[1, 0, 0]])  # a = 0: the top document
+    want = 0.5 * q + 0.5 * (docs[0] + docs[1]) / 2
+    assert np.allclose(rocchio(q, docs, k=2, a=0.5), want / np.linalg.norm(want))
+    bank = np.array([[1, 0, 0], [0.6, 0.8, 0], [0, 1, 0]], dtype=np.float32)
+    assert np.allclose(csls_hub(docs, bank, k=2, chunk=2), [(1 + 0.6) / 2, (1 + 0.8) / 2, 0.0])

@@ -500,6 +500,9 @@ def _k1_adapters(teachers, command):
     return k1, adapters, hashes
 
 
+FUSION_DEPTHS = [100, 200]  # deeper candidate lists for fusion-dev (recall and oracle only)
+
+
 def fusion_dev():
     """Dev evidence for the candidate list the teachers rerank: per dataset, for dense, BM25 and
     the two convex fusions with dense (alpha picked on dev as in the baselines), dev nDCG@10, the
@@ -512,7 +515,8 @@ def fusion_dev():
 
     out = {"git_commit": _git("rev-parse", "HEAD"), "git_dirty": bool(_git("status", "--porcelain", "-uall", "--", ".", ":!runs")),
            "candidates": CANDIDATES, "recall": "micro: relevant (grade > 0) judgments in the top-k over all relevant judgments",
-           "alpha": {}, "queries_dev": {}, "ndcg10_dev": {}, "recall_dev": {}, "oracle_ndcg10_dev": {}, "seconds": {}}
+           "alpha": {}, "queries_dev": {}, "ndcg10_dev": {}, "recall_dev": {}, "oracle_ndcg10_dev": {}, "seconds": {},
+           "depths": FUSION_DEPTHS, "recall_dev_depth": {}, "oracle_ndcg10_dev_depth": {}}  # the top-50 keys above, deeper lists here
     for name in DATASETS:
         t0 = time.time()
         d = load(name)
@@ -532,6 +536,11 @@ def fusion_dev():
             out["ndcg10_dev"].setdefault(label, {})[name] = 100 * ndcg10(qrels, run)[0]
             out["recall_dev"].setdefault(label, {})[name] = 100 * sum(len(rel[q] & top[q].keys()) for q in dev) / sum(map(len, rel.values()))
             out["oracle_ndcg10_dev"].setdefault(label, {})[name] = 100 * ndcg10(qrels, oracle(top, qrels))[0]
+            for k in FUSION_DEPTHS:  # the same two numbers for a deeper candidate list
+                top = {q: dict(sorted(r.items(), key=lambda x: -x[1])[:k]) for q, r in run.items()}
+                out["recall_dev_depth"].setdefault(str(k), {}).setdefault(label, {})[name] = \
+                    100 * sum(len(rel[q] & top[q].keys()) for q in dev) / sum(map(len, rel.values()))
+                out["oracle_ndcg10_dev_depth"].setdefault(str(k), {}).setdefault(label, {})[name] = 100 * ndcg10(qrels, oracle(top, qrels))[0]
         out["queries_dev"][name], out["seconds"][name] = len(dev), time.time() - t0
         print(name, "done", flush=True)
     out.update(peak_memory())
@@ -542,6 +551,10 @@ def fusion_dev():
     for label in out["ndcg10_dev"]:
         print(f"{label:<36}" + "".join(f"{out['ndcg10_dev'][label][n]:>8.2f}{out['recall_dev'][label][n]:>8.2f}"
                                        f"{out['oracle_ndcg10_dev'][label][n]:>8.2f}" for n in out["queries_dev"]))
+    for k in FUSION_DEPTHS:
+        print(f"top-{k} recall / oracle nDCG@10:", {label: {n: f"{out['recall_dev_depth'][str(k)][label][n]:.2f} / "
+                                                           f"{out['oracle_ndcg10_dev_depth'][str(k)][label][n]:.2f}" for n in out["queries_dev"]}
+                                                    for label in out["ndcg10_dev"]})
     print("alpha:", out["alpha"])
 
 
@@ -1107,6 +1120,469 @@ def memory_moe(teachers):
     print(f"peak VRAM {out['peak_vram_gb']:.2f} GB, peak RAM {out['peak_ram_gb']:.2f} GB, {out['seconds']['total'] / 60:.0f} min")
 
 
+def two_way(pq, halves, ref=None):
+    """Selection both ways on the dev halves. pq {config: {dataset: {qid: nDCG@10}}} (0-1 values,
+    str configs); halves {dataset: data.dev_halves}. "select->report": the config with the best
+    macro (x100, mean over datasets) on select, reported on report; "report->select" the inverse.
+    The first config wins ties. ref (one config's shape, e.g. base): deltas and paired sign-flip p
+    per dataset and on the macro (queries of all datasets concatenated, each weighted by
+    1 / (number of datasets x its half size), as memory_moe's macro_w)."""
+    from statistics import mean
+
+    from moe_lora.evaluate import paired_randomization
+
+    names = list(halves)
+
+    def half(p, h):
+        by = {n: 100 * mean(p[n][q] for q in halves[n][h]) for n in names}
+        return {**by, "macro": mean(by.values())}
+
+    w = lambda p, h: [p[n][q] / (len(names) * len(halves[n][h])) for n in names for q in halves[n][h]]
+    out = {"grid": {c: {h: half(p, h) for h in ["select", "report"]} for c, p in pq.items()}}
+    for on, rep in [("select", "report"), ("report", "select")]:
+        cfg = max(pq, key=lambda c: out["grid"][c][on]["macro"])
+        r = out[f"{on}->{rep}"] = {"pick": cfg, "picked_on": out["grid"][cfg][on], "reported": out["grid"][cfg][rep]}
+        if ref is not None:
+            r["ref"] = half(ref, rep)
+            r["delta"] = {k: r["reported"][k] - r["ref"][k] for k in r["ref"]}
+            r["p"] = {**{n: paired_randomization([pq[cfg][n][q] for q in halves[n][rep]], [ref[n][q] for q in halves[n][rep]])
+                         for n in names}, "macro": paired_randomization(w(pq[cfg], rep), w(ref, rep))}
+    return out
+
+
+def _print_two_way(label, tw):
+    for k in ["select->report", "report->select"]:
+        r = tw[k]
+        print(f"{label} {k}: pick {r['pick']} | reported", {c: round(v, 2) for c, v in r["reported"].items()},
+              "| delta", {c: round(v, 2) for c, v in r.get("delta", {}).items()}, "| p", {c: round(v, 4) for c, v in r.get("p", {}).items()},
+              flush=True)
+
+
+FREE_STEPS = [20, 60, 100, 500]  # snapshots of the free-vector fit read by free-ceiling (500 = the 6.1 reading)
+
+
+def free_ceiling(teachers):
+    """Diagnostic 6.1 as a command: one free query vector per dev question, started at its base
+    embedding and fitted (experts.fit_free, lr 3e-3, tau 0.05, T 1, 256 negatives, seed 0, 500 steps)
+    to the teacher z over its own dev candidates. Transductive upper bound for query-only
+    adaptation over the frozen index, not a method. Per snapshot step: full-corpus dense nDCG@10 on
+    dev, share of the top-10 inside the candidates, mean cosine to the base embedding; the step is
+    picked both ways on the dev halves (two_way)."""
+    cap_vram()
+    from statistics import mean
+
+
+    from moe_lora.data import DATASETS, check_leakage, dev_halves, load
+    from moe_lora.experts import T, fit_free, prepare, student
+    from moe_lora.index import DENSE_BATCH, DENSE_QUERY_PROMPT, search, to_run
+    from moe_lora.teacher import ENSEMBLE
+
+    members = K1_TEACHERS[teachers] or ENSEMBLE
+    start = time.time()
+    fit = {"lr": 3e-3, "steps": max(FREE_STEPS), "tau": 0.05, "n_neg": 256, "seed": 0}
+    out = {"git_commit": _git("rev-parse", "HEAD"), "git_dirty": bool(_git("status", "--porcelain", "-uall", "--", ".", ":!runs")),
+           "teachers": members, "steps": FREE_STEPS, "fit": {**fit, "T": T},
+           "settings": {"candidates": "experts.prepare on the dev questions (teacher-dev cache, strict reads)",
+                        "base": "student(0), untrained adapter", "retrieval": "dense top-1000 over the full corpus",
+                        "dropped": "questions prepare drops (< 2 candidates) keep their base embedding",
+                        "top10_in_candidates": "mean over fitted questions of |top-10 & own candidates| / 10",
+                        "selection": "two_way over the steps, ref = base"},
+           "queries_dev": {}, "dropped_questions": {}, "missing_pairs": {}, "halves": {}, "fit_loss": {},
+           "top10_in_candidates": {}, "cos_to_base": {}, "seconds": {}}
+    path = f"runs/free_ceiling_{teachers}.json"
+    model = student(0)
+    pq, halves = {"base": {}, **{str(k): {} for k in FREE_STEPS}}, {}
+    for name in DATASETS:
+        t0 = time.time()
+        d = load(name)
+        check_leakage(d["queries"], d["qrels"])
+        dev = list(d["qrels"]["dev"])
+        s = prepare(d, name, dev, members, name)  # the teacher-dev tag is the bare name
+        # ponytail: prepare drops questions with < 2 candidates; none is dropped on these dev sets, so fail
+        # loudly instead of re-aligning qids if that ever changes
+        if len(s["texts"]) != len(dev):
+            raise RuntimeError(f"{name}: prepare dropped {len(dev) - len(s['texts'])} dev questions")
+        rows = list(range(len(dev)))
+        halves[name] = dev_halves(name, dev)
+        out["queries_dev"][name], out["dropped_questions"][name] = len(dev), []
+        out["missing_pairs"][name], out["halves"][name] = s["missing_pairs"], {h: len(q) for h, q in halves[name].items()}
+        E0 = model.encode(s["dev_texts"], prompt=DENSE_QUERY_PROMPT, batch_size=DENSE_BATCH, normalize_embeddings=True,
+                          convert_to_numpy=True)
+        _, out["fit_loss"][name], snaps = fit_free(E0[rows], s, at=FREE_STEPS, **fit)
+        cands = [set(s["idx"][i][s["mask"][i]].tolist()) for i in range(len(rows))]
+        for step, V in [("base", E0[rows]), *((str(k), snaps[k]) for k in FREE_STEPS)]:
+            E = E0.copy()
+            E[rows] = V
+            res = search(E, s["docs"])
+            pq[step][name] = ndcg10(s["dev_qrels"], to_run(dev, s["doc_ids"], res))[1]
+            out["top10_in_candidates"].setdefault(step, {})[name] = 100 * mean(
+                len(c & set(list(res[r])[:10])) / 10 for r, c in zip(rows, cands))  # search returns each top-k sorted
+            out["cos_to_base"].setdefault(step, {})[name] = float((V * E0[rows]).sum(1).mean())
+        out["seconds"][name] = time.time() - t0
+        print(name, "fit loss", out["fit_loss"][name], "| dev nDCG@10", {k: round(100 * mean(v[name].values()), 2) for k, v in pq.items()},
+              flush=True)
+    peak_memory()
+    out["ndcg10_dev_full"] = {k: {n: 100 * mean(v[n].values()) for n in DATASETS} for k, v in pq.items()}  # all of dev, every step: descriptive
+    out["two_way"] = two_way({k: v for k, v in pq.items() if k != "base"}, halves, ref=pq["base"])
+    out["per_query_dense"] = pq
+    out["seconds"]["total"] = time.time() - start
+    out["versions"] = {lib: version(lib) for lib in LIBS}
+    _save(out, path)
+    peak_memory()
+    print("top-10 in candidates %:", out["top10_in_candidates"])
+    print("cos to base:", out["cos_to_base"])
+    _print_two_way(f"free-ceiling {teachers}", out["two_way"])
+    print(f"peak RAM {out['peak_ram_gb']:.2f} GB, {out['seconds']['total'] / 60:.1f} min")
+
+
+def fit_diag(teachers):
+    """Diagnostic 6.2 as a command: the distillation loss (eval mode, tau 0.05, T 1, no random
+    negatives, teacher z over the candidates, padding masked) of base and of the phase 3 adapters
+    (every K1 seed, sha256 checked) on the train and on the dev questions, per dataset; absolute
+    values and the relative reduction vs base."""
+    cap_vram()
+    import gc
+    from statistics import mean
+
+    import torch
+    from sentence_transformers import SentenceTransformer
+
+    from moe_lora.data import DATASETS, check_leakage, load
+    from moe_lora.experts import T, batch_sim, distill_loss, embed, prepare, student
+    from moe_lora.index import DENSE_MODEL, DENSE_REVISION, MAX_LENGTH
+    from moe_lora.evaluate import DEVICE
+    from moe_lora.teacher import ENSEMBLE
+
+    batch = 64
+    k1, adapters, hashes = _k1_adapters(teachers, "fit-diag")
+    # 0.05 is the tau of diagnostic 6.2 (the gte pick); the adapters' own training tau is the meaningful one
+    taus = sorted({0.05, k1["pick"]["tau"]})
+    members = K1_TEACHERS[teachers] or ENSEMBLE
+    start = time.time()
+    out = {"git_commit": _git("rev-parse", "HEAD"), "git_dirty": bool(_git("status", "--porcelain", "-uall", "--", ".", ":!runs")),
+           "teachers": members, "k1_adapter_sha256": hashes, "taus": taus, "k1_pick_tau": k1["pick"]["tau"], "T": T,
+           "settings": {"loss": "experts.distill_loss over the candidates only (no random negatives), model.eval(), no_grad; "
+                        "mean over questions", "train": "prepare on the train questions as phase 3", "dev": "prepare on the dev "
+                        "questions (teacher-dev cache)", "reduction": "(base - adapter) / base"},
+           "questions": {}, "missing_pairs": {}, "loss": {}, "seconds": {}}
+    sets = {}
+    for name in DATASETS:
+        d = load(name)
+        check_leakage(d["queries"], d["qrels"])
+        sets["train", name] = prepare(d, name, list(d["qrels"]["train"]), members, f"{name}-train")
+        sets["dev", name] = prepare(d, name, list(d["qrels"]["dev"]), members, name)
+        for split in ["train", "dev"]:
+            out["questions"].setdefault(split, {})[name] = len(sets[split, name]["texts"])
+            out["missing_pairs"].setdefault(split, {})[name] = sets[split, name]["missing_pairs"]["train"]  # "train" = the qids passed
+        print(name, "ready", flush=True)
+    del d
+    peak_memory()
+    out["seconds"]["prepare"] = time.time() - start
+
+    def losses(model):  # {tau: {split: {name: mean loss}}}
+        model.eval()
+        r = {}
+        with torch.no_grad():
+            for (split, name), s in sets.items():
+                tot = dict.fromkeys(taus, 0.0)
+                for b in torch.arange(len(s["texts"])).split(batch):
+                    q = embed(model, [s["texts"][i] for i in b.tolist()])
+                    b = b.to(DEVICE)
+                    sim = batch_sim(q, s["docs_t"], s["idx"][b])
+                    for tau in taus:
+                        tot[tau] += distill_loss(sim, s["z"][b], T, tau, s["mask"][b]).item() * len(b)
+                for tau in taus:
+                    r.setdefault(str(tau), {}).setdefault(split, {})[name] = tot[tau] / len(s["texts"])
+        return r
+
+    t0 = time.time()
+    out["loss"]["base"] = losses(student(0))
+    for seed in K1_SEEDS:
+        model = None
+        gc.collect()
+        model = SentenceTransformer(DENSE_MODEL, revision=DENSE_REVISION, device=DEVICE)
+        model.max_seq_length = MAX_LENGTH
+        model.load_adapter(adapters[seed])
+        out["loss"][f"k1_seed{seed}"] = losses(model)
+        print("seed", seed, out["loss"][f"k1_seed{seed}"], flush=True)
+    out["seconds"]["losses"] = time.time() - t0
+    L = out["loss"]
+    L["k1_mean"] = {t: {sp: {n: mean(L[f"k1_seed{s}"][t][sp][n] for s in K1_SEEDS) for n in DATASETS} for sp in by}
+                    for t, by in L["base"].items()}
+    out["reduction"] = {a: {t: {sp: {n: (L["base"][t][sp][n] - L[a][t][sp][n]) / L["base"][t][sp][n] for n in DATASETS} for sp in by}
+                            for t, by in L["base"].items()} for a in L if a != "base"}
+    out["seconds"]["total"] = time.time() - start
+    out["versions"] = {lib: version(lib) for lib in LIBS}
+    _save(out, f"runs/fit_diag_{teachers}.json")
+    peak_memory()
+    for a, r in out["loss"].items():
+        print(f"{a:<12}", {t: {sp: {n: round(v, 4) for n, v in by.items()} for sp, by in bt.items()} for t, bt in r.items()})
+    for t, bt in out["reduction"]["k1_mean"].items():
+        print(f"reduction k1_mean, tau {t}:", {sp: {n: f"{100 * v:.1f}%" for n, v in by.items()} for sp, by in bt.items()})
+    print(f"peak RAM {out['peak_ram_gb']:.2f} GB, {out['seconds']['total'] / 60:.1f} min")
+
+
+ROCCHIO = [{"k": k, "a": a} for k in (3, 5, 10) for a in (0.9, 0.7, 0.5)]
+CSLS = [0.25, 0.5, 1.0]
+CSLS_K = 10
+
+
+def _base_dev(model, name, d):
+    """Dev qids, base dev query embeddings and the cached base document embeddings of one dataset."""
+    import numpy as np
+
+    from moe_lora.index import DENSE_BATCH, DENSE_MODEL, DENSE_QUERY_PROMPT, DENSE_REVISION, cache_path
+
+    dev = list(d["qrels"]["dev"])
+    path = cache_path(DENSE_MODEL, DENSE_REVISION, name, d["docs"], "npy")
+    if not os.path.exists(path):
+        raise SystemExit(f"{path} missing: run `run.py baselines` first")
+    docs = np.load(path)
+    q = model.encode([d["queries"][x] for x in dev], prompt=DENSE_QUERY_PROMPT, batch_size=DENSE_BATCH, normalize_embeddings=True,
+                     convert_to_numpy=True)
+    return dev, q, docs
+
+
+def query_baselines():
+    """Training-free query-side baselines on the base model, dense-only, dev: vector Rocchio PRF
+    (experts.rocchio, grid ROCCHIO) and a CSLS-style hubness correction (experts.csls_hub over the
+    same-dataset train-question bank of base embeddings, grid CSLS). Each family picked both ways on
+    the dev halves (two_way), p vs base. Train questions are used as texts only (no train labels)."""
+    cap_vram()
+    from statistics import mean
+
+    import numpy as np
+
+    from moe_lora.data import DATASETS, check_leakage, dev_halves, load
+    from moe_lora.experts import csls_hub, rocchio, student
+    from moe_lora.index import DENSE_BATCH, DENSE_QUERY_PROMPT, search, to_run
+
+    start = time.time()
+    out = {"git_commit": _git("rev-parse", "HEAD"), "git_dirty": bool(_git("status", "--porcelain", "-uall", "--", ".", ":!runs")),
+           "grid_space": {"rocchio": ROCCHIO, "csls_g": CSLS, "csls_k": CSLS_K},
+           "settings": {"base": "student(0), untrained adapter", "rocchio": "q' = a q + (1 - a) mean of the base top-k document "
+                        "embeddings, re-normalized, then dense top-1000", "csls": "score = q.d - g * mean of d's top-10 cosine to the "
+                        "same-dataset train-question bank (base embeddings)", "selection": "two_way per family, ref = base"},
+           "halves": {}, "bank_size": {}, "seconds": {}}
+    model = student(0)
+    pq, halves = {}, {}
+    for name in DATASETS:
+        t0 = time.time()
+        d = load(name)
+        check_leakage(d["queries"], d["qrels"])
+        dev, q, docs = _base_dev(model, name, d)
+        qrels, halves[name] = d["qrels"]["dev"], dev_halves(name, dev)
+        out["halves"][name] = {h: len(x) for h, x in halves[name].items()}
+        score = lambda Q, D: ndcg10(qrels, to_run(dev, d["doc_ids"], search(Q, D)))[1]
+        pq.setdefault("base", {})[name] = score(q, docs)
+        for c in ROCCHIO:
+            pq.setdefault(f"rocchio_k{c['k']}_a{c['a']}", {})[name] = score(rocchio(q, docs, c["k"], c["a"]), docs)
+        bank = model.encode([d["queries"][x] for x in d["qrels"]["train"]], prompt=DENSE_QUERY_PROMPT, batch_size=DENSE_BATCH,
+                            normalize_embeddings=True, convert_to_numpy=True)
+        out["bank_size"][name] = len(bank)
+        hub = csls_hub(docs, bank, CSLS_K)
+        D = np.hstack([docs, hub[:, None]]).astype(np.float32)
+        for g in CSLS:  # [q, -g] . [d, hub] = q.d - g * hub
+            pq.setdefault(f"csls_g{g}", {})[name] = score(np.hstack([q, np.full((len(q), 1), -g, np.float32)]), D)
+        out["seconds"][name] = time.time() - t0
+        print(name, {k: round(100 * mean(v[name].values()), 2) for k, v in pq.items()}, flush=True)
+    peak_memory()
+    out["two_way"] = {fam: two_way({k: v for k, v in pq.items() if k.startswith(fam)}, halves, ref=pq["base"]) for fam in ["rocchio", "csls"]}
+    out["per_query_dense"] = pq
+    out["seconds"]["total"] = time.time() - start
+    out["versions"] = {lib: version(lib) for lib in LIBS}
+    _save(out, "runs/query_baselines.json")
+    peak_memory()
+    for fam, tw in out["two_way"].items():
+        _print_two_way(fam, tw)
+    print(f"peak RAM {out['peak_ram_gb']:.2f} GB, {out['seconds']['total'] / 60:.1f} min")
+
+
+TWOSTAGE_LAMS = [0.25, 0.5, 1.0]
+
+
+def twostage_scaled(teachers):
+    """Node A5: the phase 3b twostage adapters (cache/adapters/3b_twostage_<teachers>_seed*, sha256
+    checked against runs/lora_3b_<teachers>.json) with the LoRA delta scaled by lambda in
+    TWOSTAGE_LAMS; dense-only dev, seed mean per query, lambda picked both ways (two_way), p vs
+    base. lambda 1 must reproduce the 3b twostage report macro (CPU here vs T4 there)."""
+    cap_vram()
+    import gc
+    from statistics import mean
+
+    from sentence_transformers import SentenceTransformer
+
+    from moe_lora.data import DATASETS, check_leakage, dev_halves, load
+    from moe_lora.evaluate import DEVICE
+    from moe_lora.experts import scale_lora, student
+    from moe_lora.index import DENSE_BATCH, DENSE_MODEL, DENSE_QUERY_PROMPT, DENSE_REVISION, MAX_LENGTH, search, to_run
+
+    src = f"runs/lora_3b_{teachers}.json"
+    with open(src) as f:
+        ref3b = json.load(f)
+    expected = {r["seed"]: r["adapter_sha256"] for r in ref3b["losses"]["twostage"]}
+    adapters = {seed: f"cache/adapters/3b_twostage_{teachers}_seed{seed}" for seed in K1_SEEDS}
+    hashes = {seed: _sha256(f"{p}/adapter_model.safetensors") for seed, p in adapters.items()}
+    for seed, h in hashes.items():
+        if expected.get(seed) != h:
+            raise SystemExit(f"{adapters[seed]} has sha256 {h}, {src} recorded {expected.get(seed)}")
+    start = time.time()
+    out = {"git_commit": _git("rev-parse", "HEAD"), "git_dirty": bool(_git("status", "--porcelain", "-uall", "--", ".", ":!runs")),
+           "teachers": ref3b["teachers"], "lams": TWOSTAGE_LAMS, "adapter_sha256": hashes, "twostage_pick_3b": ref3b["picks"]["twostage"],
+           "settings": {"retrieval": "dense top-1000, dev", "seed_mean": "per-query nDCG@10 averaged over K1_SEEDS before the "
+                        "halves", "selection": "two_way over lambda, ref = base (student(0))"}, "halves": {}, "seconds": {}}
+    data, halves = {}, {}
+    model = student(0)
+    pq_base = {}
+    for name in DATASETS:
+        d = load(name)
+        check_leakage(d["queries"], d["qrels"])
+        dev, q, docs = _base_dev(model, name, d)
+        data[name] = (dev, [d["queries"][x] for x in dev], docs, d["doc_ids"], d["qrels"]["dev"])
+        halves[name] = dev_halves(name, dev)
+        out["halves"][name] = {h: len(x) for h, x in halves[name].items()}
+        pq_base[name] = ndcg10(data[name][4], to_run(dev, d["doc_ids"], search(q, docs)))[1]
+    del d
+
+    def per_query(m):
+        r = {}
+        for name, (dev, texts, docs, ids, qrels) in data.items():
+            q = m.encode(texts, prompt=DENSE_QUERY_PROMPT, batch_size=DENSE_BATCH, normalize_embeddings=True, convert_to_numpy=True)
+            r[name] = ndcg10(qrels, to_run(dev, ids, search(q, docs)))[1]
+        return r
+
+    by_seed = {str(lam): [] for lam in TWOSTAGE_LAMS}
+    for seed in K1_SEEDS:
+        model = None
+        gc.collect()
+        model = SentenceTransformer(DENSE_MODEL, revision=DENSE_REVISION, device=DEVICE)
+        model.max_seq_length = MAX_LENGTH
+        model.load_adapter(adapters[seed])
+        for lam in TWOSTAGE_LAMS:
+            scale_lora(model, lam)
+            by_seed[str(lam)].append(per_query(model))
+        print("seed", seed, "done", flush=True)
+    peak_memory()
+    pq = {lam: {n: {q: mean(p[n][q] for p in ps) for q in ps[0][n]} for n in DATASETS} for lam, ps in by_seed.items()}
+    out["two_way"] = two_way(pq, halves, ref=pq_base)
+    half_macro = lambda p: mean(100 * mean(p[n][q] for q in halves[n]["report"]) for n in DATASETS)
+    mine, theirs = out["two_way"]["grid"]["1.0"]["report"]["macro"], ref3b["report"]["twostage"]["macro"]["mean"]
+    out["check_lambda1"] = {"report_macro_cpu": mine, "report_macro_3b": theirs, "diff": mine - theirs, "pass": abs(mine - theirs) <= 0.05,
+                            "seeds_3b": ref3b["report"]["twostage"]["macro"]["seeds"]}
+    out["report_per_seed"] = {lam: [half_macro(p) for p in ps] for lam, ps in by_seed.items()}
+    out["per_query_dense"] = {"base": pq_base, **pq}
+    out["seconds"]["total"] = time.time() - start
+    out["versions"] = {lib: version(lib) for lib in LIBS}
+    _save(out, f"runs/twostage_scaled_{teachers}.json")
+    peak_memory()
+    for lam, g in out["two_way"]["grid"].items():
+        print(f"lambda {lam}: select {g['select']['macro']:.2f} report {g['report']['macro']:.2f}", {n: round(g['report'][n], 2) for n in DATASETS})
+    _print_two_way(f"twostage-scaled {teachers}", out["two_way"])
+    print("lambda 1 check:", out["check_lambda1"], "| per-seed report macro:", out["report_per_seed"])
+    print(f"peak RAM {out['peak_ram_gb']:.2f} GB, {out['seconds']['total'] / 60:.1f} min")
+
+
+BGE_BASE, BGE_BASE_REVISION = "BAAI/bge-base-en-v1.5", "a5beb1e3e68b9ab74eb54cfd186867f64f240e1a"
+TIMING_DOCS = 1000
+
+
+def _cpu_name():
+    import platform
+
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k:
+            return winreg.QueryValueEx(k, "ProcessorNameString")[0].strip()
+    except (ImportError, OSError):
+        return platform.processor()
+
+
+def cpu_timing():
+    """Wall seconds on this CPU for the pieces a CPU-only plan would run: prepare per dataset (train
+    questions, ensemble), fit_free on all train questions (60 steps, as the memory uses), one epoch
+    of train() with the phase 3 pick on student(1), and encoding TIMING_DOCS FiQA documents with
+    bge-small and bge-base (extrapolated to the three corpora). Model loading is not timed."""
+    cap_vram()
+    import gc
+
+    import torch
+    from sentence_transformers import SentenceTransformer
+
+    from moe_lora.data import DATASETS, check_leakage, load
+    from moe_lora.evaluate import DEVICE
+    from moe_lora.experts import BATCH, fit_free, prepare, student, train
+    from moe_lora.index import DENSE_BATCH, DENSE_MODEL, DENSE_QUERY_PROMPT, DENSE_REVISION, MAX_LENGTH
+    from moe_lora.teacher import ENSEMBLE
+
+    with open("runs/lora_k1_ensemble.json") as f:
+        k1 = json.load(f)["pick"]
+    pick = {k: k1[k] for k in ["lr", "tau", "n_neg", "epochs"]}
+    start = time.time()
+    out = {"git_commit": _git("rev-parse", "HEAD"), "git_dirty": bool(_git("status", "--porcelain", "-uall", "--", ".", ":!runs")),
+           "cpu": _cpu_name(), "logical_cpus": os.cpu_count(), "torch_threads": torch.get_num_threads(), "device": DEVICE,
+           "k1_pick": pick, "bge_base_revision": BGE_BASE_REVISION, "settings": {"timing": "time.time() wall seconds, model loading "
+           "excluded", "encode": f"first {TIMING_DOCS} FiQA documents, batch DENSE_BATCH, max length MAX_LENGTH, fp32, normalized",
+           "train_epoch": "first epoch of experts.train(student(1), sets, **k1 pick)"},
+           "corpus": {}, "queries_train": {}, "seconds": {"prepare": {}, "encode_train_base": {}, "fit_free_60": {}}}
+    sets = {}
+    for name in DATASETS:
+        d = load(name)
+        check_leakage(d["queries"], d["qrels"])
+        t0 = time.time()
+        sets[name] = prepare(d, name, list(d["qrels"]["train"]), ENSEMBLE, f"{name}-train")
+        out["seconds"]["prepare"][name] = time.time() - t0
+        out["corpus"][name], out["queries_train"][name] = len(d["docs"]), len(sets[name]["texts"])
+        if name == "fiqa":
+            fiqa_docs = d["docs"][:TIMING_DOCS]
+        print(name, "prepare", round(out["seconds"]["prepare"][name], 1), flush=True)
+    del d
+    peak_memory()
+
+    model = student(0)
+    for name, s in sets.items():
+        t0 = time.time()
+        q0 = model.encode(s["texts"], prompt=DENSE_QUERY_PROMPT, batch_size=DENSE_BATCH, normalize_embeddings=True, convert_to_numpy=True)
+        out["seconds"]["encode_train_base"][name] = time.time() - t0
+        t0 = time.time()
+        fit_free(q0, s)  # the 3b / phase 4 settings: 60 steps
+        out["seconds"]["fit_free_60"][name] = time.time() - t0
+        print(name, "encode", round(out["seconds"]["encode_train_base"][name], 1), "fit_free", round(out["seconds"]["fit_free_60"][name], 1), flush=True)
+    _save(out, "runs/cpu_timing.json")
+
+    model = None
+    model = student(1)
+    t0 = time.time()
+    _, out["train_epoch1_loss"] = next(train(model, sets, **pick))
+    out["seconds"]["train_one_epoch"] = time.time() - t0
+    out["train_steps_one_epoch"] = sum(-(-len(s["texts"]) // BATCH) for s in sets.values())
+    print("one epoch", round(out["seconds"]["train_one_epoch"], 1), flush=True)
+    _save(out, "runs/cpu_timing.json")
+
+    model = None
+    del sets
+    gc.collect()
+    total = sum(out["corpus"].values())
+    out["encode_docs"] = {}
+    for m, rev in [(DENSE_MODEL, DENSE_REVISION), (BGE_BASE, BGE_BASE_REVISION)]:
+        enc = SentenceTransformer(m, revision=rev, device=DEVICE)
+        enc.max_seq_length = MAX_LENGTH
+        t0 = time.time()
+        enc.encode(fiqa_docs, batch_size=DENSE_BATCH, normalize_embeddings=True, convert_to_numpy=True)
+        sec = time.time() - t0
+        out["encode_docs"][m] = {"docs": len(fiqa_docs), "seconds": sec, "docs_per_second": len(fiqa_docs) / sec,
+                                 "extrapolated_hours_all_corpora": sec / len(fiqa_docs) * total / 3600, "all_corpora_docs": total}
+        print(m, out["encode_docs"][m], flush=True)
+        del enc
+        gc.collect()
+    out["seconds"]["total"] = time.time() - start
+    out["versions"] = {lib: version(lib) for lib in LIBS}
+    _save(out, "runs/cpu_timing.json")
+    peak_memory()
+    print(json.dumps(out["seconds"], indent=1))
+    print(f"peak RAM {out['peak_ram_gb']:.2f} GB, {out['seconds']['total'] / 60:.1f} min")
+
+
 def label_free(points, members):
     """Could a judge have made the stage A selection without labels? points: one dict per
     (config, epoch) with dense, macro_dense, judge and macro_judge from dev_eval. Per judge: rank
@@ -1152,9 +1628,12 @@ def _sha256(path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=["baselines", "teacher-dev", "label-train", "lora-k1", "drift", "fusion-dev", "lora-3b",
-                                            "memory-moe"])
-    parser.add_argument("--teachers", choices=list(K1_TEACHERS), default="ensemble", help="lora-k1, drift, lora-3b and memory-moe only")
+                                            "memory-moe", "free-ceiling", "fit-diag", "query-baselines", "twostage-scaled", "cpu-timing"])
+    parser.add_argument("--teachers", choices=list(K1_TEACHERS), default="ensemble",
+                        help="lora-k1, drift, lora-3b, memory-moe, free-ceiling, fit-diag and twostage-scaled only")
     args = parser.parse_args()
     {"baselines": baselines, "teacher-dev": teacher_dev, "label-train": label_train, "fusion-dev": fusion_dev,
      "lora-k1": lambda: lora_k1(args.teachers), "drift": lambda: drift(args.teachers), "lora-3b": lambda: lora_3b(args.teachers),
-     "memory-moe": lambda: memory_moe(args.teachers)}[args.command]()
+     "memory-moe": lambda: memory_moe(args.teachers), "free-ceiling": lambda: free_ceiling(args.teachers),
+     "fit-diag": lambda: fit_diag(args.teachers), "query-baselines": query_baselines,
+     "twostage-scaled": lambda: twostage_scaled(args.teachers), "cpu-timing": cpu_timing}[args.command]()
