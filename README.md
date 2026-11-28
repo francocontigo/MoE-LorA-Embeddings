@@ -521,7 +521,43 @@ limiar; as sementes do k-means e do sorteio e o sha256 dos centróides. Grava
 `runs/memory_moe_<professores>.json` no início (com o portão) e depois de cada bloco, no mesmo
 arquivo.
 
-Resultado: a preencher pelo run.
+Resultado com o conjunto gte + granite (`runs/memory_moe_ensemble.json`, commit `dd22b01`, T4 do
+Kaggle, 8 minutos, pico de 1,28 GB de VRAM e 3,57 GB de RAM, nenhum par faltando). nDCG@10 denso na
+metade `report`; p-valores do teste pareado ponderado como a média dos três datasets:
+
+| Braço | NFCorpus | SciFact | FiQA | Média | Contra o base | p (média) contra o base / contra a memória única |
+|---|---|---|---|---|---|---|
+| `base` | 33,48 | 78,12 | 41,27 | 50,96 |  |  |
+| `memory_pooled` | 34,40 | 78,75 | 41,53 | 51,56 | +0,60 | 0,212 / – |
+| `memory_clusters` | 34,25 | 78,84 | 41,70 | 51,60 | +0,64 | 0,183 / 0,705 |
+| `memory_pooled_fallback` | 34,11 | 78,75 | 41,52 | 51,46 | +0,50 | 0,302 / 0,023 |
+| `memory_random_clusters` | 33,86 | 77,95 | 41,83 | 51,21 | +0,25 | 0,539 / 0,249 |
+| `memory_oracle_dataset` | 34,39 | 78,75 | 41,51 | 51,55 | +0,60 | 0,232 / 0,664 |
+| `memory_clusters_lambda_per_cluster` | 34,25 | 78,84 | 41,42 | 51,50 | +0,55 | 0,268 / 0,658 |
+| `memory_on_k1` | 34,29 ± 0,08 | 79,51 ± 1,31 | 40,83 ± 0,40 | 51,55 | +0,59 | 0,410 / 0,973 |
+| `moe_lora` | 33,68 ± 0,32 | 77,99 ± 1,44 | 40,91 ± 0,30 | 50,86 | -0,10 | 0,905 / 0,400 |
+| `moe_lora_wise` | 33,68 ± 0,32 | 77,99 ± 1,44 | 40,91 ± 0,30 | 50,86 | -0,10 | 0,905 / 0,400 |
+| `moe_lora_memory` | 34,22 ± 0,30 | 79,79 ± 0,44 | 40,91 ± 0,18 | 51,64 | +0,68 | 0,307 / 0,884 |
+
+Escolhas na `select`: memória única com k = 20 e lambda 0,25; memória com grupos com K = 4, k = 20,
+lambda 0,25 e limiar no 10º percentil (8,9% das perguntas da `report` voltam ao base); o `wise` dos
+LoRAs por grupo ficou em lambda 1,0.
+
+- **Portão: reprovado.** A memória com 4 grupos (51,60) empata com a memória única (51,56),
+  p = 0,71. O achado é que uma memória única basta.
+- Os grupos saem quase puros por dataset (pureza de 0,56 a 1,0 com K = 4), mas isso não ajuda: a
+  busca pelos vizinhos na memória única já encontra perguntas do mesmo domínio. O roteador oráculo,
+  que manda cada pergunta para a memória do próprio dataset, também empata (51,55).
+- Grupos aleatórios pioram (+0,25 contra +0,60), então a memória precisa de vizinhos parecidos de
+  verdade, como esperado.
+- A MoE de LoRAs por grupo, que era o desenho original, não ganha do base (-0,10). Com a memória
+  por cima chega a +0,68, o mesmo que a memória sozinha.
+- Curva do tamanho do log (média na `report`, 3 sorteios por fração): 10% das perguntas 50,66
+  (abaixo do base, 50,96); 25% 51,19; 50% 51,26; 100% 51,56. O ganho cresce com o log e ainda não
+  parou de crescer em 100% (8.789 perguntas).
+- Mesmo o melhor sistema não é significativo na média dos três datasets (memória única contra o
+  base: p = 0,21). Por dataset, só o NFCorpus é (p = 0,005); o SciFact tem 50 perguntas na
+  `report`.
 
 ## Rodando no Kaggle
 
