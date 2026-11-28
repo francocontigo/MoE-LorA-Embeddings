@@ -13,9 +13,14 @@ Tudo roda dentro de 2 GB de VRAM e 8 GB de RAM, verificados por código em `moe_
 
 - `cap_vram()` limita o alocador do PyTorch a 1,75 GB e reserva 0,25 GB para o contexto CUDA, que
   fica fora do alocador (medido em ~0,1 GB na GTX 1650). Passar do limite gera erro de falta de
-  memória. Todo ponto de entrada chama `cap_vram()` antes de usar a GPU.
-- `peak_memory()` registra o pico de VRAM e de RAM do run e falha se a RAM passou de 8 GB. A
-  checagem de RAM acontece no fim do run, não interrompe no meio.
+  memória. Todo ponto de entrada chama `cap_vram()` antes de usar a GPU. Para medir o contexto em
+  outra placa, os JSONs gravam também `device_used_gb` (memória ocupada na placa) e
+  `reserved_now_gb` (alocador) no momento da chamada; a diferença é o contexto (numa placa
+  compartilhada, como a de vídeo local, `device_used_gb` inclui os outros processos).
+- `peak_memory()` registra o pico de VRAM e de RAM do processo (`peak_wset` no Windows,
+  `ru_maxrss` no Linux) e falha se a RAM passou de 8 GB. A checagem lê o pico em pontos fixos:
+  depois de montar os candidatos, antes das horas de GPU, e no fim, depois de gravar os resultados.
+  Ela não interrompe o run no instante em que a RAM passa do limite.
 - Os dois valem só para o processo principal: nada de processos filhos usando GPU
   (`num_workers=0`).
 
@@ -90,8 +95,10 @@ granite. Só usa os ids das perguntas de treino; os rótulos de relevância do t
 nenhuma pergunta de teste entra. As notas ficam no cache por par em `cache/teacher__*.sqlite`, de
 onde as fases seguintes as leem. Leva cerca de 14 horas. Se for interrompido, rodar o mesmo comando
 de novo retoma de onde parou: só os pares que faltam vão para a GPU. Grava `runs/label_train.json`
-(pares, vazão, pico de VRAM por professor, pico de RAM). O pico de VRAM é o do último processo:
-depois de uma retomada ele cobre só os pares que faltavam.
+(pares, vazão, pico de VRAM por professor, pico de RAM), regravado depois de cada professor e
+dataset. O pico de VRAM é o do último processo: depois de uma retomada ele cobre só os pares que
+faltavam. A vazão é registrada com o nome da GPU e calculada só com as linhas gravadas com esse
+nome; as linhas anteriores a essa mudança (sem nome de GPU) ficam fora da conta.
 
 ## Um LoRA generalista, K=1 (fase 3)
 
@@ -107,6 +114,11 @@ entra: nenhuma pergunta de teste é buscada nem avaliada.
 - Rótulos: as notas dos professores (lidas do cache da fase 2b) sobre o top-50 da fusão de cada
   pergunta de treino, z-normalizadas por pergunta; no conjunto, a média dos professores é
   z-normalizada de novo, para o alvo ter a mesma nitidez com um ou dois professores.
+- Cache estrito: só `label-train` e `teacher-dev` pontuam pares. `lora-k1` e `drift` só leem o
+  cache e nunca carregam um cross-encoder. Se faltar mais de 0,1% dos pares, o run para com erro
+  (os rótulos não foram produzidos); abaixo disso, o par que falta sai da lista de candidatos e o
+  run grava quantos saíram (`missing_pairs`). Motivo: listas refeitas em outro dispositivo podem
+  diferir por um ou dois pares na borda do top-50 (2 de 275 mil pares de treino do FiQA na CPU).
 - Aluno: LoRA rank 8, alpha 16, em `query` e `value`, sem dropout no LoRA, fp32. O embedding da
   consulta segue o mesmo caminho do denso base (prompt, CLS, normalizado), então um adaptador sem
   treino reproduz o modelo base exatamente. Os embeddings dos documentos são os do cache, fixos.
@@ -140,17 +152,21 @@ entra: nenhuma pergunta de teste é buscada nem avaliada.
   que foi julgada); e o juiz não é totalmente livre de rótulo, porque o peso da fusão que define
   os candidatos foi escolhido com os rótulos do dev.
 - Os três adaptadores do estágio B ficam em `cache/adapters/k1_<professores>_seed<i>/` (formato
-  PEFT), como controle da fase seguinte. Grava `runs/lora_k1_<professores>.json`.
+  PEFT), como controle da fase seguinte, com o sha256 de cada um no JSON. Grava
+  `runs/lora_k1_<professores>.json` depois do estágio A e de novo no fim, no mesmo arquivo.
+- O treino na CUDA não é reproduzível bit a bit a partir da semente (não há modo determinístico):
+  os pontos do estágio A podem mudar cerca de 0,1 entre duas rodadas.
 
 Resultado com o gte como único professor (`runs/lora_k1_gte.json`, nDCG@10 no dev, T4 do Kaggle,
-31 minutos, pico de 1,41 GB de VRAM e 2,4 GB de RAM):
+31 minutos, pico de 1,41 GB de VRAM; os 2,4 GB de RAM gravados são a RAM no fim do run, não o
+pico, porque a medida no Linux estava errada nessa versão do código):
 
 | Sistema | NFCorpus | SciFact | FiQA | Média |
 |---|---|---|---|---|
 | Denso base | 32,56 | 73,78 | 40,94 | 49,09 |
 | K=1, só denso (média de 3 sementes) | 33,51 | 73,80 | 41,34 | 49,55 |
 | Desvio entre sementes | 0,04 | 0,28 | 0,12 | |
-| Diferença para o base | +0,95 | +0,02 | +0,40 | +0,46 |
+| Diferença para o base | +0,96 | +0,03 | +0,40 | +0,46 |
 | p-valor pareado | 0,043 | 0,986 | 0,545 | |
 | Híbrido base (denso + BM25) | 33,96 | 74,33 | 42,22 | 50,17 |
 | K=1 híbrido (média de 3 sementes) | 34,39 | 74,98 | 42,39 | 50,59 |
@@ -198,7 +214,9 @@ o experimento só mede.
   julgamentos de documentos novos) e `old` (só os do retrato), cada um com as perguntas que ficam
   com pelo menos um documento relevante. Três sistemas por repetição: o modelo base, o adaptador do
   retrato e o adaptador da fase 3 com a mesma semente (`cache/adapters/k1_<professores>_seed<i>/`,
-  referência de teto; sem ele, o comando para).
+  referência de teto; sem ele, ou com sha256 diferente do gravado na fase 3, o comando para; um
+  JSON da fase 3 sem sha256 só gera um aviso, e o hash visto fica no JSON do drift).
+- O JSON é regravado depois de cada semente, no mesmo arquivo.
 - Grava `runs/drift_<professores>.json`: por dataset e grupo, número de perguntas, nDCG@10 dos três
   sistemas por repetição, média e desvio; por repetição, o p-valor do teste pareado de sinais
   aleatórios entre o adaptador do retrato e o base nas perguntas `new`; perguntas descartadas e
@@ -220,7 +238,10 @@ vazão medida lá é a da T4, não a da GTX 1650.
   dataset para `cache/`, instala pelo `uv.lock`, roda um comando do `run.py` com limite de tempo e
   deixa na saída o que o comando escreveu ou mudou em `cache/` e a pasta `runs/`.
 - A saída é gravada também quando o comando falha. Como as notas dos professores vão para o sqlite
-  a cada 2.048 pares, uma rodada de rotulagem interrompida é retomada pela seguinte.
+  a cada 2.048 pares, uma rodada de rotulagem interrompida é retomada pela seguinte. No fim do
+  tempo o comando recebe SIGINT e, se não sair em 120 s, SIGKILL. O script imprime o
+  `PRAGMA integrity_check` de cada sqlite copiado, copia junto os arquivos `-journal`/`-wal` e
+  mostra a memória da GPU (`nvidia-smi`) antes e depois do comando.
 - Depois de cada rodada: baixar a saída, conferir (integridade do sqlite e contagem de pares
   contra o cache local), juntar no `cache/` local e subir uma nova versão do dataset antes de
   lançar a próxima. Os `runs/*.json` entram no git.
@@ -230,4 +251,5 @@ vazão medida lá é a da T4, não a da GTX 1650.
 
 Os testes rodam sem GPU com `CUDA_VISIBLE_DEVICES=-1`; nesse caso `test_cuda_available` e
 `test_vram_cap` falham por não haver GPU, o que é esperado. Os professores continuam presos à CUDA:
-sem GPU, uma nota que falte no cache dá erro em vez de ser calculada na CPU.
+sem GPU, em `label-train` e `teacher-dev`, uma nota que falte no cache dá erro em vez de ser
+calculada na CPU.
