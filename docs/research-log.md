@@ -795,6 +795,48 @@ and the reverse; macro-weighted sign-flip p as `MOE_GATE`.
   questions 12.5 s; one phase 3 training epoch 168 s; encoding documents 24.9 docs/s (bge-small),
   8.4 docs/s (bge-base), i.e. 0.74 h and 2.21 h for the 66,454 documents.
 
+### 5.11 Block A1 + A4: the memory in the hybrid, leave-one-out, strata, smoothness (CPU)
+
+Code `e493799`, result `runs/memory_lab_ensemble.json` (`2d50bbc`, `git_dirty` false). Ensemble
+teacher; pooled log of the 8,789 train questions exactly as phase 4. LOO: every train question is a
+query with its own log row masked; train qrels are read **only to score LOO** (owner approval,
+2026-11-28); (k, λ) come from the dev `select` half. Hybrid: convex fusion with BM25 at the alpha of
+`runs/teacher_dev.json` (the deployed weight), same alpha for base and memory.
+
+| | Dense | Hybrid |
+|---|---|---|
+| Dev report half, select→report pick (k 50, λ 0.25) | +0.98 / +0.72 / +0.40, macro +0.70 (p = 0.137) | −0.18 / −0.11 / +0.24, macro −0.01 (p = 0.98) |
+| Dev, reverse direction | macro +0.40 (p = 0.51) | macro −0.05 (p = 0.89) |
+| LOO, 8,789 train questions | +0.78 / +2.10 / −0.07, **macro +0.94 [0.65, 1.23]**, p = 0.0001 | +0.16 / +0.41 / −0.34, macro +0.08 [−0.12, 0.27], p = 0.45 |
+
+- Reproduction: at memory_moe's configuration (k 20, λ 0.25) the report macro is 51.605 vs 51.561
+  on the T4 (diff 0.044). The CPU pick moved to k 50 on a 0.04 select-half near-tie (CPU and T4 free
+  vectors differ in the third decimal of the fit loss).
+- **Not a cache** (pre-registered `CACHE_RULE`): 65.4% of the LOO dense macro gain comes from
+  questions with nearest-neighbour cosine ≥ 0.90 and 44.0% from the top quintile, both under 70%.
+  The gain does concentrate on close neighbours: SciFact LOO gain by quintile of nearest-neighbour
+  cosine 0.09 / 0.28 / 1.39 / 4.13 / 4.66. Share of questions with a neighbour at cos ≥ 0.90: 10% /
+  36% / 1% (NF / SF / FiQA). Dev questions with a token-Jaccard ≥ 0.8 train near-duplicate: 0.3% /
+  19% / 0%.
+- **Smoothness (A4):** the residual cosine of 20-NN train pairs rises with question cosine in every
+  dataset (NF 0.32 → 0.55 → 0.89 at question cosine 0.60-0.65 / 0.80-0.85 / ≥ 0.95; SF 0.31 → 0.65 →
+  0.92; FiQA 0.28 → 0.44 → 0.90; random pairs 0.25-0.26). FiQA is slightly less smooth at equal
+  similarity, but mainly has almost no close neighbours, which accounts for its flat memory gain.
+- **Alpha sensitivity and redundancy [diag]** (sub-agent analysis, scratch `alpha_sweep.py` /
+  `analyze.py`, same code path, per-query values matching the JSON exactly; to become a
+  `memory-lab` section before any of it is cited): alpha re-picked on `select` for each arm gives
+  report +0.04 [−0.37, 0.45]; dev-picked alpha on LOO −0.09 [−0.26, 0.08]; the optimistic LOO oracle
+  alpha +0.15 [−0.05, 0.36]. The dense gain correlates with what BM25 fusion adds over dense (r = 0.33
+  / 0.56 / 0.29) and sits on questions where BM25 beats dense; fusion keeps ~20% of the memory's
+  improvements and 19-43% of its harms. The FiQA hybrid loss is diffuse over questions with no close
+  neighbour (nearest cosine < 0.80) and present at every alpha from 0.1 to 0.8.
+- **Decision (rule D21, fixed before the run):** the hybrid gain is < +0.2 and the LOO hybrid CI
+  crosses 0, so the memory-centred framing (paths M and M-cache) is dropped. The paper is the honest
+  empirical study (path E); A2 and A3 are not run. The memory enters as "a training-free query-side
+  memory gives a real dense gain (+0.94 LOO) that BM25 fusion already covers". Open for the owner:
+  this does support the memory for dense-only deployments (e.g. a closed embedding API with no
+  lexical index), which the hybrid rule did not cover.
+
 ---
 
 ## 6. Diagnostics (dev only, scratch scripts, not yet reproducible commands)
