@@ -30,16 +30,26 @@ WARMUP = 0.1  # linear warmup over this fraction of the first epoch's steps, the
 T = 1.0  # teacher temperature
 
 
-def prepare(d, name, qids, teachers, tag):
+def prepare(d, name, qids, teachers, tag, keep=None):
     """One dataset ready for training on qids (labels: teacher z-scores over the fusion candidates,
     averaged over the teachers) and for the dev evaluation. tag names the dataset in the teacher
     throughput log. Cached teacher scores are read; a missing one is scored on CUDA. Also the
-    judge pseudo-qrels of the dev questions (judge_qrels), from the teacher-dev scores."""
+    judge pseudo-qrels of the dev questions (judge_qrels), from the teacher-dev scores.
+    keep: a set of doc ids (corpus snapshot). Training then sees only those documents: candidate
+    lists are filtered to them (padded to equal length, mask False on the padding), a question left
+    with fewer than 2 candidates is dropped, and random negatives come from pool = their indices."""
     dev = list(d["qrels"]["dev"])
     alpha, cands = candidates(d, name, list(dict.fromkeys([*qids, *dev])))  # one encoding pass for both
     dev_cands, cands = {q: cands[q] for q in dev}, {q: cands[q] for q in qids}
     with open("runs/teacher_dev.json") as f:  # other candidates would not be in the cache and get scored here
         assert alpha == json.load(f)["alpha"][name], "fusion weight differs from the teacher-dev run"
+    if keep is not None:
+        # ponytail: the full-corpus fusion top-50 minus the documents outside the snapshot, not the
+        # top-50 of a fusion over the snapshot alone (lists come out shorter, and the BM25 statistics
+        # and fusion weight still saw the whole corpus); exact would rebuild both indexes per snapshot
+        cands = {q: {doc: v for doc, v in c.items() if doc in keep} for q, c in cands.items()}
+        qids = [q for q in qids if len(cands[q]) >= 2]  # a single candidate has no ranking to learn
+        cands = {q: cands[q] for q in qids}
     # z-normalized again after averaging: the mean of two z-scores has a smaller spread, and the
     # target must be as sharp for the ensemble as for one teacher
     z = znorm(ensemble([teacher_run(m, d, cands, tag)[0] for m in teachers]))
@@ -48,9 +58,14 @@ def prepare(d, name, qids, teachers, tag):
     pos = {doc: i for i, doc in enumerate(d["doc_ids"])}
     docs = np.load(_cache_path(DENSE_MODEL, DENSE_REVISION, name, d["docs"], "npy"))  # written by candidates()
     dev_texts = [d["queries"][q] for q in dev]
+    k = max(map(len, z.values()))
+    pad = lambda q: k - len(z[q])  # padding repeats the first candidate: a negative drawn there is masked anyway
     return {"alpha": alpha, "texts": [d["queries"][q] for q in qids],
-            "idx": torch.tensor([[pos[doc] for doc in z[q]] for q in qids], device=DEVICE),
-            "z": torch.tensor([list(z[q].values()) for q in qids], dtype=torch.float32, device=DEVICE),
+            "idx": torch.tensor([[pos[doc] for doc in z[q]] + [pos[next(iter(z[q]))]] * pad(q) for q in qids], device=DEVICE),
+            "z": torch.tensor([list(z[q].values()) + [0.0] * pad(q) for q in qids], dtype=torch.float32, device=DEVICE),
+            "mask": torch.tensor([[True] * len(z[q]) + [False] * pad(q) for q in qids], device=DEVICE),
+            "pool": torch.tensor(sorted(pos[doc] for doc in keep), device=DEVICE) if keep is not None
+            else torch.arange(len(pos), device=DEVICE),
             "docs": docs, "docs_t": torch.from_numpy(docs).to(DEVICE), "doc_ids": d["doc_ids"],
             "dev_qids": dev, "dev_texts": dev_texts, "dev_qrels": d["qrels"]["dev"], "dev_bm25": bm25(d["docs"], dev_texts),
             "judge_qrels": judge}
@@ -88,11 +103,18 @@ def embed(model, texts):
     return F.normalize(model(features)["sentence_embedding"], dim=-1)
 
 
-def distill_loss(sim, teacher_z, T, tau):
+def distill_loss(sim, teacher_z, T, tau, mask=None):
     """KL(softmax(teacher_z / T) || softmax(sim / tau)), averaged over queries. Columns of sim past
-    teacher_z are extra negatives: teacher probability 0, so they only enter the student softmax."""
+    teacher_z are extra negatives: teacher probability 0, so they only enter the student softmax.
+    mask (same shape as teacher_z): False marks padding, out of both softmaxes and the gradient."""
+    k = teacher_z.shape[1]
+    if mask is not None:
+        teacher_z = teacher_z.masked_fill(~mask, float("-inf"))
+        sim = torch.cat([sim[:, :k].masked_fill(~mask, float("-inf")), sim[:, k:]], 1)
     p = torch.softmax(teacher_z / T, -1)
-    log_q = torch.log_softmax(sim / tau, -1)[:, :teacher_z.shape[1]]
+    log_q = torch.log_softmax(sim / tau, -1)[:, :k]
+    if mask is not None:
+        log_q = log_q.masked_fill(~mask, 0.0)  # p = 0 there, and 0 * -inf would be NaN in kl_div
     return F.kl_div(log_q, p, reduction="batchmean")
 
 
@@ -120,10 +142,10 @@ def train(model, sets, lr, tau, n_neg, epochs):
                 # query's own candidates is masked out; a relevant document outside the top-50 can
                 # still be drawn (about n_neg / corpus size per relevant document), mine harder
                 # negatives if that starts to hurt.
-                neg = torch.randint(len(s["docs_t"]), (n_neg,), device=DEVICE)
+                neg = s["pool"][torch.randint(len(s["pool"]), (n_neg,), device=DEVICE)]
                 neg_sim = (q @ s["docs_t"][neg].T).masked_fill((idx[:, :, None] == neg).any(1), float("-inf"))
                 sim = torch.cat([sim, neg_sim], 1)
-            loss = distill_loss(sim, s["z"][b.to(DEVICE)], T, tau)
+            loss = distill_loss(sim, s["z"][b.to(DEVICE)], T, tau, s["mask"][b.to(DEVICE)])
             opt.zero_grad()
             loss.backward()
             opt.step()
