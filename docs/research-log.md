@@ -1,0 +1,973 @@
+# Research log: query-side LoRA experts for label-free hybrid search
+
+This log is the raw material for a paper. It records every design decision, the evidence behind
+it, the alternatives that were considered, the results so far (positive and negative), and the
+threats to validity. It is written from the repository state at commit `2abdb00`
+(2026-11-28 13:48 -0300).
+
+Conventions:
+
+- All nDCG@10 values are x100. "Dev" is the labelled dev split; "test" is the BEIR test split.
+- Every number cites its source: a file in `runs/`, a commit (short hash), or the
+  diagnostics list in section 6 (marked **[diag]**). Numbers that exist only in the README or in
+  working notes are marked **[README]** or **[notes]** and listed again in section 9.4.
+- "Macro" is the unweighted mean over NFCorpus, SciFact and FiQA.
+- The approved project plan lives outside the repository; it is cited as "the plan".
+
+---
+
+## 0. Status at a glance
+
+| Phase | What | Gate | Status | Source |
+|---|---|---|---|---|
+| 0 | Project, memory guard (2 GB VRAM / 8 GB RAM) | CUDA available, VRAM guard fires in a test | passed | `02e3d7b`, `tests/test_smoke.py` |
+| 1 | Data, evaluation harness, baselines | reproduce published BM25 and bge-small within 0.5 on test | **passed** | `runs/baselines.json` (`f60b4d1`) |
+| 2a | Teacher selection on dev | >= 1 point over the best base hybrid on >= 2 of 3 datasets | **passed** (gte, granite, ensemble) | `runs/teacher_dev.json` (`b804e9e`) |
+| 2b | Teacher labels on the train questions | none | done (gte and granite) | `runs/label_train_*.json` (`2abdb00`) |
+| 3 | One generalist query LoRA (K=1) | seed mean > base dense on >= 2 of 3, macro > base | **passed** by the rule with both teachers, no significant difference: gte +0.46 macro, ensemble +0.49 | `runs/lora_k1_gte.json` (`9989883`), `runs/lora_k1_ensemble.json` (`be19465`) |
+| ext. 1 | Label-free judge | none (observational) | measured with gte run | `runs/lora_k1_gte.json` |
+| ext. 2 | Corpus change (drift) | none | measured with gte; inconclusive | `runs/drift_gte.json` (`7d8cb07`) |
+| 3b | A better student (arms on dev halves) | none | designed and coded; run pending | `run.py lora-3b` (`fdfd0ce`, `8280011`) |
+| 4-7 | MoE, reassignment, growth, final test | see plan | not started | the plan |
+| ext. 3 | Output-vector adapter for closed API embeddings | none | not started | the plan |
+
+---
+
+## 1. Problem, setting and claims
+
+### 1.1 Problem
+
+Enterprise search over a private corpus, with these practical conditions:
+
+- the only adaptation signal is a **log of user questions with no relevance labels**;
+- the document index is expensive to rebuild, so the **document embeddings must stay fixed**;
+- the hardware budget is small (2 GB VRAM, 8 GB RAM);
+- new kinds of questions keep appearing.
+
+Proposed system (the plan, "Ideia central"): a frozen hybrid retriever (BM25 or learned sparse +
+`BAAI/bge-small-en-v1.5`, 33M parameters, 384 dimensions), plus LoRA adapters on the **query
+tower only**, trained by distilling a local cross-encoder's scores over the top-50 hybrid
+candidates of each logged question. The adapters are organised as a mixture of experts that is
+discovered by clustering the logged questions, routed by nearest centroid with fallback to the
+base model, and grown incrementally when unmatched questions accumulate.
+
+Language: English first. Evaluation: BEIR nDCG@10 on NFCorpus, SciFact and FiQA-2018.
+
+### 1.2 Claims we hope to make, and their current support
+
+| # | Claim | Current support |
+|---|---|---|
+| C1 | A query-only LoRA distilled from a cross-encoder on an unlabelled question log improves a 33M dense retriever without re-indexing. | **Weak, dev only.** gte-only teacher: +0.96 / +0.03 / +0.40 dense nDCG@10 (macro +0.46), paired p = 0.043 / 0.986 / 0.545 (`runs/lora_k1_gte.json`). The registered main teacher (ensemble) has not been run yet. |
+| C2 | A mixture of query-side experts discovered from the questions beats a single generalist adapter. | **Not tested** (phase 4). |
+| C3 | New experts can be added for new question types without hurting old ones. | **Not tested** (phase 6). |
+| C4 | Tier 1: beat every published model of the same size and the best hybrid of the base model. Tier 2: beat models 4-10x larger. Tier 3 (NV-Embed-v2, supervised): recorded, not promised. | **Not tested** (test split reserved for phase 7). Note: on the phase 1 harness check, the base hybrid alone is already at or above the tier 1 single-model numbers (section 5.1), so tier 1 must be read as "beat the base hybrid". |
+| C5 | A query adapter trained on a corpus snapshot still helps on documents indexed later, with no retraining. | **Inconclusive** (`runs/drift_gte.json`, section 5.6). |
+| C6 | The teacher can replace dev labels for model selection (label-free judge). | **Partial.** Kendall tau 0.56-0.67 with real dev nDCG over 96 grid points; choosing by the judge costs 0.22-0.60 of a 0.83 macro gain (`runs/lora_k1_gte.json`). |
+| C7 | The frozen document index is not what limits query-side adaptation; the student is. | **Diagnostic only [diag]** (section 6). Not a paper result until the diagnostics become repo commands. |
+
+---
+
+## 2. Constraints and why
+
+### 2.1 Hardware caps (enforced in code)
+
+- **VRAM 2 GB.** `cap_vram()` in `moe_lora/evaluate.py` sets the PyTorch allocator fraction so
+  allocator + a fixed 0.25 GB allowance for the CUDA context stay within 2 GB; exceeding it raises
+  out-of-memory. Every entry point in `run.py` calls it first. The cap is a fraction of the card,
+  so it applies on any GPU (GTX 1650 4 GB locally, Kaggle T4 16 GB). The 0.25 GB context
+  allowance was measured as ~0.1 GB on the GTX 1650 **[README]**; it has not been measured on the
+  T4 in any committed run (runs after `4412c02` record `device_used_gb` and `reserved_now_gb` to
+  allow that check).
+- **RAM 8 GB.** `peak_memory()` reads the process peak (`peak_wset` on Windows, `ru_maxrss` on
+  Linux since `4412c02`) at fixed points and raises if it exceeds 8 GB. It does not stop a run at
+  the instant RAM crosses the limit.
+- Single process on the GPU (`num_workers=0`), one GPU job at a time.
+- Why: the owner's target deployment budget. The local card is a GTX 1650 4 GB; 2 GB is a
+  deliberate, stricter cap so that results transfer to small inference boxes.
+
+Consequences that shaped decisions: the 568M teacher `bge-reranker-v2-m3` only fits in fp16
+(fp32 weights alone are 2.3 GB, `moe_lora/teacher.py`); the learned sparse encoder runs with
+batch 4 because batch 8 hits the cap on 512-token SciFact batches (`moe_lora/index.py`).
+
+### 2.2 Label-free scenario
+
+The training signal is only the train **questions** of each dataset (their relevance labels are
+never read). Labels are used on the dev split for model selection, which the plan justifies as
+realistic ("a small labelled set is realistic in a company"). Test labels are used once at the
+end (and once in phase 1 to check the harness).
+
+### 2.3 Frozen document index
+
+Document embeddings are computed once with the base model and cached; only the query tower is
+adapted. Enterprise motivation: creating, replacing or removing an expert never requires
+re-indexing the corpus; all experts live in the same vector space, so experts can be mixed and
+the system can fall back to the base model. Cost: the student can only move queries, never
+documents. Section 6 checks how much room that leaves.
+
+---
+
+## 3. Protocol
+
+### 3.1 Datasets and splits
+
+Only three small BEIR datasets have train questions separate from test (the plan). Hub
+revisions are pinned in `moe_lora/data.py`.
+
+| Dataset | Corpus | Train | Dev | Test | Notes |
+|---|---|---|---|---|---|
+| NFCorpus | 3,633 | 2,582 | 323 | 323 | 8 train and 1 dev questions dropped as text duplicates of later splits |
+| SciFact | 5,183 | 707 | 100 | 300 | no official dev: 100 train questions moved to dev (`random.Random(0)`); 2 train questions dropped as duplicates |
+| FiQA-2018 | 57,638 | 5,500 | 500 | 648 | none dropped |
+
+Source: `runs/baselines.json` (`queries`, `corpus`, `dropped_duplicate_queries`).
+
+Duplicate handling (`data.load`): the published splits repeat a few question texts across splits.
+Test stays as published (comparability with the literature); the copy is dropped from the earlier
+split of each pair (train vs test, dev vs test, then train vs dev).
+
+Evaluation is per dataset over that dataset's corpus (comparable to published numbers). The
+plan's joint index of the three corpora (~66k documents) as an enterprise simulation is **not
+implemented** yet.
+
+### 3.2 Metric and statistics
+
+- nDCG@10 with `pytrec_eval` (trec_eval gains, as BEIR and MTEB use); a query missing from a run
+  counts as 0 (`moe_lora/evaluate.py`).
+- Dense retrieval: exact top-1000 by dot product over normalised embeddings.
+- Paired test: two-sided sign-flip randomisation test on per-query differences, 10,000
+  permutations, seed 0 (`paired_randomization`). The plan's phase 7 mentions a per-query
+  bootstrap; the code uses sign-flip throughout. Decide before phase 7 and keep one.
+- Seeds: std is the sample std over seeds (n-1).
+
+### 3.3 What each split is used for
+
+| Split | Used for | Not used for |
+|---|---|---|
+| train questions (no labels) | teacher candidates and labels, training, memory bank (3b) | relevance labels are never read |
+| dev (labels) | fusion weight alpha, teacher choice, grid selection, phase gates, diagnostics; from phase 3b on, split into select and report halves | - |
+| test (labels) | phase 1 harness check only; final evaluation once in phase 7 | any selection |
+
+### 3.4 Leakage guards in code
+
+- `data.check_leakage` raises if two of train/dev/test share a question id or a normalised
+  question text; every command calls it after loading.
+- `teacher.candidates` raises if any test question id is passed ("test queries cannot be
+  candidates"), so no test question is ever labelled by a teacher or trained on.
+- `lora-k1`, `drift` and `lora-3b` never retrieve or evaluate a test question.
+- `label-train` and `prepare` check that the fusion weight used to build candidates equals the one
+  recorded in `runs/teacher_dev.json` (`ValueError` otherwise).
+- Strict teacher cache (since `b43225c`): only `label-train` and `teacher-dev` may score pairs;
+  training commands read the cache and fail if more than 0.1% of pairs are missing
+  (`teacher.MISSING_MAX`), else drop the missing pair and record `missing_pairs`.
+- Adapters are tied to the run that produced them by sha256 (since `b43225c`); `drift` and
+  `lora-3b` refuse a mismatching adapter.
+- Tests: `tests/test_smoke.py` covers leakage, nDCG known answer, fusion, distillation loss and
+  padding, negative masking, strict cache, judge, dev halves, memory shift, LoRA scaling.
+
+### 3.5 Pre-registered gates
+
+| Phase | Gate (fixed before running) | Where |
+|---|---|---|
+| 1 | BM25 and dense within 0.5 of published test nDCG@10 on all 3 datasets | `run.py` `TOLERANCE`, `GATED` |
+| 2a | teacher reranking the fusion top-50 beats the best base hybrid on dev by >= 1 point on >= 2 of 3 datasets | `run.py` `GATE_POINTS`, `GATE_DATASETS` |
+| 3 | seed-mean dense dev nDCG@10 above base dense on >= 2 of 3 datasets AND macro above base macro; p-values informative only | `run.py` `K1_GATE` |
+| 3b | no gate: measures and picks the phase 4 student | README |
+| 4 | MoE beats K=1 on dev with a paired test, else report that one LoRA suffices | the plan |
+| 6 | a new expert is born on its own; FiQA does not drop; new domains rise | the plan |
+| 7 | tables generated from `runs/*.json`; gains declared only with p < 0.05 against the tier baseline | the plan |
+
+Note the tension between phase 3's gate (no significance needed) and the plan's phase 7 rule
+(p < 0.05). Phase 3 passed on its own rule; under the phase 7 rule only NFCorpus would count.
+
+### 3.6 Dev halves from phase 3b on
+
+`data.dev_halves`: dev question ids sorted by sha1 of `"<dataset>:<id>"`, cut in the middle;
+`select` gets the smaller half. Sizes: NFCorpus 161 / 162, SciFact 50 / 50, FiQA 250 / 250
+(derived from the dev sizes above). Every phase 3b choice uses `select`; every reported number
+and p-value uses `report`. Phase 3 (`lora-k1`) keeps using the whole dev split as registered.
+
+### 3.7 Test use
+
+The test split has been evaluated exactly once, in phase 1 (`runs/baselines.json`), to check that
+the harness reproduces published numbers. That run also recorded test numbers for the hybrids,
+so those values have been seen; nothing was tuned on them (alphas are chosen on dev). The next
+test evaluation is phase 7.
+
+---
+
+## 4. Decision log
+
+Each entry: date (from commit or approval), decision, alternatives, evidence, consequence.
+
+### D1. Setting: label-free question log, English, hard hardware caps (2026-11-27)
+- **Decision:** main scenario is "questions only, no relevance labels", English first; 2 GB VRAM
+  and 8 GB RAM enforced in code.
+- **Alternatives:** labelled fine-tuning (not the enterprise situation); multilingual first.
+- **Evidence:** owner's choice; plan "Contexto".
+- **Consequence:** pseudo-labels from a local cross-encoder; teachers limited to what fits 2 GB.
+  Commits `7462bac`, `02e3d7b`, `b92b1c6`.
+
+### D2. Base model and frozen document index (2026-11-27)
+- **Decision:** `bge-small-en-v1.5` (33M) frozen; LoRA only on the query tower; document
+  embeddings computed once.
+- **Alternatives:** fine-tune both towers (requires re-indexing; Jain et al. 2601.04646 report a
+  small loss for query-only, number not verified from the abstract); a larger base (does not leave
+  room for teacher and training within 2 GB).
+- **Evidence:** plan table (RouterRetriever 2409.02685; Jain et al. 2601.04646).
+- **Consequence:** an untrained adapter (B = 0) reproduces the base model exactly; this is used
+  as the "base" arm in every run (same code path).
+
+### D3. Datasets, dev for SciFact, duplicate removal (2026-11-27)
+- **Decision:** NFCorpus, SciFact, FiQA; SciFact dev = 100 train questions (seed 0); duplicate
+  texts dropped from the earlier split.
+- **Alternatives:** other BEIR sets (no separate train questions); keep duplicates (leakage).
+- **Evidence:** `runs/baselines.json` split sizes; commit `cf10ab6`.
+- **Consequence:** SciFact dev is drawn from the train distribution and is small (100; 50 per half).
+
+### D4. Harness check on test (phase 1 gate) (2026-11-27)
+- **Decision:** accept the harness: BM25 and dense within 0.5 of published on all 3 datasets.
+- **Evidence:** `runs/baselines.json` (run at `b21eca6`, committed `f60b4d1`); table 5.1.
+- **Consequence:** published tier numbers are comparable to ours; test is now closed until phase 7.
+
+### D5. Convex fusion rather than RRF, alpha on dev (2026-11-27)
+- **Decision:** min-max normalised convex combination, alpha in {0, 0.1, ..., 1} chosen on dev.
+- **Alternatives:** RRF (k = 60).
+- **Evidence:** literature before running (Bruch et al. 2210.11934: CC outperforms RRF in and out
+  of domain, verified from abstract). After running, on test (seen in phase 1 only): convex beats
+  RRF in 5 of 6 (pair, dataset) cells; RRF wins dense+sparse on SciFact (72.03 vs 71.27). RRF of
+  dense+BM25 on FiQA (36.30) is below dense alone (40.35) (`runs/baselines.json`).
+- **Consequence:** alpha = 0.5 / 0.7 / 0.8 for dense+BM25 and 0.4 / 1.0 / 0.7 for dense+sparse
+  (`runs/baselines.json`).
+
+### D6. Teacher candidate list: top-50 of dense+BM25 convex fusion (2026-11-28)
+- **Decision:** teachers rerank the top-50 of the dense+BM25 fusion.
+- **Alternatives:** dense+learned-sparse fusion; dense only; top-100 (teacher optimisation 2b,
+  not tried).
+- **Evidence (after the fact, `runs/fusion_dev.json`, `7c6db02`):** dense+BM25 has the highest
+  macro oracle ceiling of the top-50 (75.82 vs 74.58 for dense+sparse, 73.90 dense, 64.34 BM25).
+  The difference comes from SciFact, where the dev-picked alpha for dense+sparse is 1.0 (dense
+  only) and its recall@50 is 95.73 vs 99.15. On NFCorpus and FiQA dense+sparse is within 0.5 of
+  the ceiling.
+- **Consequence:** the choice predates the measurement; the measurement supports it. It was
+  promoted from a scratch script (`diag_fusion.py`) to a repo command (`run.py fusion-dev`).
+
+### D7. Teacher selection (phase 2a) (2026-11-28)
+- **Decision:** teacher = ensemble of `gte-reranker-modernbert-base` and
+  `granite-embedding-reranker-english-r2` (mean of per-question z-scores).
+- **Alternatives and outcomes:**
+  - `ms-marco-MiniLM-L12-v2` (33M): **failed** - below the student itself on all 3 datasets
+    (31.47 / 68.87 / 39.47 vs base dense dev 32.56 / 73.78 / 40.94). Negative result; matches the
+    plan's declared risk.
+  - `bge-reranker-v2-m3` (568M, fp16 only): **rejected** - 1.17 pairs/s on the GTX 1650, ~104 h
+    estimated to label train, and not better than the 150M teachers on the two dev sets measured
+    (33.12 / 75.55; FiQA not measured).
+  - gte alone: passes the gate (+1.59 SciFact, +6.32 FiQA; -0.06 NFCorpus vs the best base hybrid).
+  - granite alone: passes (+0.31 NFCorpus, +3.23 SciFact, +2.62 FiQA).
+  - ensemble: the only non-mix row >= 1 point above the best base hybrid on all three
+    (+1.38 / +2.99 / +6.41).
+- **Evidence:** `runs/teacher_dev.json` (run `30dd330`, committed `b804e9e`); table 5.2.
+- **Consequence:** the owner's teacher optimisation 1 (ensemble) adopted up front. Optimisation 2
+  was partially explored (stronger teacher: bge-reranker-v2-m3, negative; top-100: not tried).
+  Optimisation 3 (teacher + fusion score) was measured only as a dev-tuned, optimistic mix row
+  (ensemble + fusion 36.32 / 79.03 / 49.21) and is not used as a training target. The plan's GPU
+  time estimate for bge-reranker-v2-m3 (~4 h for ~445k pairs) was off by ~25x; MiniLM was
+  estimated at 20 min and measured at ~1.6 h (`train_labelling_hours_est`).
+- **Open caveat:** the granite model card does not itemise all its training data; the three
+  datasets are not among the named sources, but this is not confirmed **[README]**.
+
+### D8. Teacher precision (2026-11-28)
+- **Decision:** fp32 for the 150M teachers; fp16 only for bge-reranker-v2-m3.
+- **Evidence:** fp16 vs fp32 on 512 FiQA pairs: 0 NaN, Spearman 1.0 (rounded; >0.9999
+  **[README]**), max abs diff 0.0095 / 0.0074 / 0.0014 (MiniLM / gte / granite)
+  (`runs/teacher_dev.json` `fp16_check`).
+- **Consequence:** the plan's worry about fp16 NaN on GTX 16xx did not materialise; fp32 kept
+  anyway for the labels.
+
+### D9. Train labels (phase 2b) (2026-11-28)
+- **Decision:** score the fusion top-50 of every train question with both teachers; cache per
+  (question text, document text) pair in sqlite; z-normalise per question; for the ensemble,
+  average and z-normalise again so the target has the same sharpness as one teacher.
+- **Evidence:** 439,450 candidate pairs (129,100 / 35,350 / 275,000); unique scored keys
+  126,771 / 35,250 / 274,979 (duplicate texts collapse) (`runs/label_train_*.json`).
+- **Consequence:** labels are reusable by any later phase and ensemble; no train label is read.
+  Commits `3d65547`, `b1aca25`.
+
+### D10. Move heavy GPU runs to Kaggle T4 (2026-11-28)
+- **Decision:** run labelling and training on Kaggle's free T4 with the same code and the same
+  2 GB cap (allocator fraction); runner `kaggle_run.py`; private dataset for `cache/`.
+- **Alternatives:** keep everything on the GTX 1650 (~7 h per 150M teacher; ~100 h for the 568M
+  one); a paid GPU (excluded: zero paid calls in the plan).
+- **Evidence:** GTX 1650 dev rates 13.2-21.7 pairs/s for the 150M teachers
+  (`runs/teacher_dev.json`); T4 rates gte FiQA 43.7, granite 23.7 / 24.6 / 38.2 pairs/s
+  (`runs/label_train_*.json`).
+- **Consequence:** labels come from two GPUs (gte NFCorpus and SciFact on the GTX 1650, gte FiQA
+  and all granite on the T4). Same-pair scores differ by at most 1.4e-5 across the two cards
+  (296k gte pairs) **[README]**. Commit `e60b681`, hardened in `17a8967`.
+
+### D11. Phase 3 design: one generalist LoRA, listwise distillation (2026-11-28)
+- **Decision:** LoRA r = 8, alpha 16 on `query` and `value`, no LoRA dropout, fp32; loss KL
+  between softmax(teacher z, T = 1) and softmax(student dot products / tau) over the 50
+  candidates, optional n_neg uniform random negatives with teacher probability 0; AdamW, batch 32
+  (one dataset per batch), linear warmup over 10% of the first epoch, constant LR. Stage A grid
+  at seed 0: lr {1e-4, 3e-4, 1e-3} x tau {0.02, 0.05} x n_neg {0, 256}, 8 epochs, dev after every
+  epoch (96 points), pick by macro dense dev. Stage B: the pick with seeds 1, 2, 3 (none of them
+  the selection seed).
+- **Alternatives:** the plan's design is listwise KL over the teacher's whole top-50 ranking; no
+  other loss was run in phase 3 (a regression loss to per-question vectors is the 3b `twostage`
+  arm). DoRA / rsLoRA / PiSSA (plan: within 1-2% of vanilla LoRA when
+  LR is tuned, Lee et al. 2602.04998, verified from abstract but measured on LLM tasks, not
+  retrieval) kept as a phase 5 flag.
+- **Evidence:** plan table; commits `67e3d36`, `e1e618e`.
+- **Consequence:** stage B seeds give an unbiased estimate of the picked configuration on dev
+  (except that dev was also used for the pick; see 7.1).
+
+### D12. Extension 1: label-free judge (approved 2026-11-28)
+- **Decision:** on every dev evaluation, also score the dense run against teacher pseudo-qrels
+  (grade = max(0, round(z)) over the 50 candidates, others 0), for judges gte, granite and
+  ensemble; report Kendall tau, Spearman rho and regret over the stage A points. Observational
+  only; never used for selection or gates.
+- **Evidence:** commit `67ef80d`; results 5.4.
+- **Known limits:** circular when the judge trained the student (hence granite as an independent
+  judge in the gte run); documents brought in from outside the 50 candidates are unjudged (grade
+  0), which favours systems close to the base (`judged10` drops from 98-100% for the base to
+  89-96% for the adapters); the candidate list depends on alpha, which was picked with dev labels.
+
+### D13. Phase 3 run with gte as the only teacher first (2026-11-28)
+- **Decision:** run `lora-k1 --teachers gte` (the registered ablation) before the main ensemble
+  run.
+- **Reason (inferred from commit order):** granite train labels were produced later
+  (`runs/label_train_granite.json` committed at 13:48, after the phase 3 gte result at 12:11).
+- **Evidence:** `runs/lora_k1_gte.json` (run at `bfcbefd`, committed `9989883`); table 5.3.
+- **Consequence:** gate passed by rule (above base on all three, macro +0.46) but the gain is
+  small and significant only on NFCorpus (p = 0.043). The gte teacher alone reranking the top-50
+  is at -0.06 / +1.59 / +6.32 vs the best base hybrid; the student keeps a fraction of that. This
+  motivated the diagnostics (section 6) and phase 3b.
+
+### D14. Extension 2: corpus change (drift) (approved 2026-11-28)
+- **Decision:** per seed 1-3, a random 70% snapshot of each corpus; train with the phase 3 pick
+  on candidate lists filtered to the snapshot (re-z-normalised, masked padding, negatives only
+  from the snapshot); evaluate dense over the full corpus against dev qrels restricted to old or
+  new documents; compare base, snapshot adapter, and the phase 3 full-corpus adapter of the same
+  seed. No gate.
+- **Approximation:** the snapshot lists are the full-corpus fusion top-50 minus new documents
+  (mean length 34.6-35.2 instead of 50), and BM25 statistics and alpha saw the whole corpus.
+- **Evidence:** commits `209a90a`, `bfcbefd`; result `runs/drift_gte.json` (run `4d226f6`,
+  committed `7d8cb07`); table 5.6.
+- **Consequence:** inconclusive (see 5.6). The README has no result section for it yet.
+
+### D15. Diagnosis: the student, not the frozen index, is the bottleneck (2026-11-28)
+- **Decision:** treat phase 3's small gain as student underfitting, not as an index ceiling.
+- **Alternatives considered:** (a) the frozen index caps query-side gains; (b) the teacher is the
+  ceiling (owner's rule would then trigger teacher optimisations 2-3).
+- **Evidence [diag]:** free query vectors fitted to the teacher reach +3.05 / +2.12 / +8.48 (read after 500 Adam steps) over
+  base dense (rules out (a) at this scale); the phase 3 adapter cuts the distillation loss by only
+  15-29% on train vs >90% for free vectors, with similar relative cuts on dev (underfit, and what
+  is learned transfers). (b) is ruled out by phase 2a: the teacher is far above the student.
+- **Consequence:** phase 3b (more capacity, interpolation, two-stage regression, memory).
+
+### D16. Ideas borrowed from other fields: keep memory, Rocchio as baseline, drop CSLS (2026-11-28)
+- **Decision:** keep a non-parametric memory of past questions (kNN-LM / kNN-MT style) as a 3b
+  arm; keep vector Rocchio PRF only as a baseline; discard CSLS hubness correction.
+- **Evidence [diag]:** memory (k = 50, lambda = 0.25, pooled log) +0.75 / +0.47 / +0.49 (macro
+  +0.57) vs the phase 3 LoRA +0.96 / +0.03 / +0.40 (macro +0.46), without training the encoder.
+  Rocchio: best +0.22 / -0.04 / +0.51 depending on settings, often negative. CSLS: +0.70 on
+  NFCorpus at the mildest setting, down to -6.6 (SciFact) and -8.8 (FiQA).
+- **Consequence:** `experts.memory` and the `memory` arm in `lora-3b`. The memory grid in 3b
+  (k {20, 50} x lambda {0.25, 0.5}) was fixed after seeing these whole-dev diagnostics.
+
+### D17. Code audit and fixes (2026-11-28, commits `4412c02`..`016ae71`)
+Found and fixed:
+- Peak RAM on Linux was the current RSS (psutil has no peak there), not the peak. RAM numbers of
+  runs made on Kaggle before `4412c02` are end-of-run values (`label_train_*.json`,
+  `lora_k1_gte.json`). Fix: `ru_maxrss` on Linux (`4412c02`).
+- Training commands could silently score missing teacher pairs on the GPU. Fix: strict cache
+  with a 0.1% tolerance and `missing_pairs` recorded (`b43225c`). `lora_k1_gte.json` (run at
+  `bfcbefd`) predates this: whether it scored any pair is not recorded.
+- Results were written only at the end. Fix: partial writes after each stage, atomic replace
+  (`b43225c`).
+- Adapters were not tied to run files. Fix: sha256 recorded and checked (`b43225c`).
+  `lora_k1_gte.json` and `drift_gte.json` have no adapter hashes; `_k1_adapters` only warns in
+  that case.
+- Kaggle runner: SIGINT before SIGKILL, sqlite integrity check, nvidia-smi before and after
+  (`17a8967`); numpy and scipy declared as direct dependencies (`5cff23d`).
+- CUDA training is not bitwise reproducible from the seed (no deterministic mode); stage A points
+  move by ~0.1 between reruns **[README, notes]** (`016ae71`).
+
+### D18. Phase 3b: a better student before the experts (approved 2026-11-28)
+- **Decision:** dev halves (select / report); arms, all dense-only, seeds 1-3 where trained:
+  - `base` (reference); `k1` (phase 3 adapters from disk, sha256 checked);
+  - `wise`: LoRA delta scaled by lambda in {0.5, 1.0, 1.5, 2.0} (WiSE-FT-style weight
+    interpolation; lambda = 1 is k1, lambda = 0 is base, both checked numerically);
+  - `capacity`: r = 16, alpha 32, on every encoder linear (query, key, value, attention output,
+    intermediate, output; pooler excluded), backbone dropout off; grid lr {1e-4, 3e-4, 1e-3} x
+    tau {0.05, 0.1} x n_neg {0, 256}, 8 epochs;
+  - `twostage` (EmbedDistill-like): stage 1 a free vector per train question fitted to the teacher
+    (Adam 3e-3, 60 steps, tau 0.05, 256 negatives, seed 0); stage 2 the phase 3 LoRA trained with
+    mean(1 - cos) to those vectors; grid lr {1e-4, 3e-4, 1e-3};
+  - `memory`: pooled train-question bank, keys = base embeddings, residual = free vector minus the
+    train embedding under the system; softmax(sim / 0.05) over the top k; grid k {20, 50} x lambda
+    {0.25, 0.5}; on `base` and on the best trained arm by `select`.
+- **Alternatives:** go straight to phase 4 with the weak phase 3 student (rejected: a MoE of weak
+  experts would mostly measure the student's underfit); LP-FT-style staged training (2202.10054)
+  (not chosen; the two-stage arm is the closest analogue); larger tau beyond 0.1 (tau 0.05 was at
+  the grid edge in phase 3).
+- **Reporting:** report half only; p-values vs base and vs k1 (36, descriptive, no correction).
+  k1 and everything built on it were selected on the full dev, which includes the report half, so
+  they are favoured there; the cleanest comparison is against base.
+- **Evidence:** commits `5cdb02f`, `fdfd0ce`, `8280011`, `fb3b978`.
+- **Consequence:** run pending (section 5.7).
+
+### D19. Phase 4 design additions from other fields (2026-11-28, plan)
+- A **shared expert plus per-cluster residual experts** (PLE / MMoE from recommender systems,
+  shared experts in MoE LLMs; STEM 2308.13537 discusses shared vs task-specific embeddings).
+- **Cold start for a new cluster** as a weighting over existing experts before it gets its own
+  (cluster adaptive training from speech; SAML 2406.19706 and HyperTTS 2404.04645 are related
+  speech adaptation work).
+- Status: design only.
+
+### D20. Extension 3: output-vector adapter (approved 2026-11-28, last)
+- **Decision:** a low-rank correction applied to the output query embedding (for closed,
+  API-served embeddings where weights are not available), compared with the in-weights LoRA on the
+  same bge-small. CPU. The internal product that motivates it and its data stay out of the paper,
+  the repo and Kaggle.
+- Status: not started.
+
+---
+
+## 5. Results so far
+
+### 5.1 Phase 1 baselines (test, harness check only)
+
+Source: `runs/baselines.json` (run at `b21eca6`, committed `f60b4d1`). Published numbers are from
+`run.py` `PUBLISHED` (bm25s paper arXiv 2407.03618 Table 3; model cards).
+
+| System | NFCorpus | SciFact | FiQA | Published | Gate |
+|---|---|---|---|---|---|
+| BM25 (bm25s, Lucene k1 1.5 b 0.75) | 32.10 | 68.63 | 25.14 | 32.1 / 68.7 / 25.1 | pass |
+| Dense bge-small-en-v1.5 | 34.30 | 71.27 | 40.35 | 34.3 / 71.3 / 40.3 | pass |
+| Learned sparse doc-v3-distill | 34.46 | 70.80 | 35.71 | 34.5 / 70.8 / 35.6 | info |
+| dense+BM25 RRF | 36.37 | 72.36 | 36.30 | - | - |
+| dense+BM25 convex | 36.46 | 72.92 | 41.50 | - | - |
+| dense+sparse RRF | 35.30 | 72.03 | 41.00 | - | - |
+| dense+sparse convex | 36.16 | 71.27 | 42.20 | - | - |
+
+Largest deviation from published on gated rows: 0.07 (BM25 SciFact). Peak VRAM 1.07 GB, peak
+RAM 3.07 GB.
+
+Tier context (published numbers from the plan, not re-verified here): tier 1 gte-small
+34.8 / 72.7 / 39.4, opensearch doc-v3-distill 34.5 / 70.8 / 35.6; tier 2 arctic-embed-m-v2.0
+35.9 / 71.8 / 44.0, opensearch doc-v3-gte 36.0 / 72.5 / 40.7; tier 3 NV-Embed-v2 45.2 / 80.1 /
+65.7 (trained on these datasets' labels). The base dense+BM25 convex hybrid is already above
+every tier 1 single model on all three test sets and above tier 2 on NFCorpus and SciFact, but
+not on FiQA (41.50 vs 44.0). Hybrid-vs-single-model is not like for like; a paper must compare
+the adapted hybrid against the base hybrid and against the larger models' own hybrids if
+possible.
+
+Caveat: these test values have been seen; nothing was tuned on them.
+
+### 5.2 Phase 2a: teachers on dev
+
+Source: `runs/teacher_dev.json` (run at `30dd330`, committed `b804e9e`). Reranking the dense+BM25
+convex top-50, 512 tokens. Best base hybrid = max of the two convex hybrids on dev.
+
+| System | NFCorpus | SciFact | FiQA | Gate |
+|---|---|---|---|---|
+| Best base hybrid (dev) | 34.31 | 74.33 | 42.78 | reference |
+| Fusion top-50 (dense+BM25 convex) | 33.96 | 74.33 | 42.22 | fail |
+| Oracle ceiling of the top-50 | 58.60 | 99.00 | 69.85 | reference |
+| ms-marco-MiniLM-L12-v2 (33M) | 31.47 | 68.87 | 39.47 | fail |
+| gte-reranker-modernbert-base (150M) | 34.25 | 75.93 | 49.10 | pass |
+| granite-embedding-reranker-english-r2 (150M) | 34.62 | 77.56 | 45.40 | pass |
+| bge-reranker-v2-m3 (568M, fp16) | 33.12 | 75.55 | not run | fail (2 datasets only) |
+| Ensemble gte + granite | 35.69 | 77.32 | 49.19 | pass |
+| Mix: ensemble + fusion (weight tuned on the same dev) | 36.32 | 79.03 | 49.21 | optimistic |
+| Mix: gte + fusion (same) | 35.85 | 77.69 | 50.58 | optimistic |
+| Mix: granite + fusion (same) | 35.51 | 78.28 | 46.43 | optimistic |
+| Mix: MiniLM + fusion (same) | 34.20 | 74.95 | 43.59 | optimistic |
+
+Throughput on the GTX 1650 (pairs/s, NFCorpus / SciFact / FiQA): MiniLM 55.0 / 56.2 / 94.7; gte
+13.3 / 13.9 / 21.7; granite 13.2 / 13.8 / 21.5; bge-reranker-v2-m3 1.17 / 1.17. Estimated train
+labelling hours at those rates: 1.63 / 6.92 / 6.98 / 104.2. The recorded peak VRAM (0.25 GB) is
+not a measurement: the final run read scores from the cache.
+
+### 5.3 Phase 3: one generalist LoRA, gte teacher only (dev)
+
+Source: `runs/lora_k1_gte.json` (run at `bfcbefd`, committed `9989883`). Kaggle T4 **[README]**;
+1,841 s total; peak VRAM 1.41 GB; recorded RAM 2.41 GB is end-of-run, not peak (pre-`4412c02`).
+
+| System | NFCorpus | SciFact | FiQA | Macro |
+|---|---|---|---|---|
+| Base dense | 32.56 | 73.78 | 40.94 | 49.09 |
+| K=1 dense, mean of seeds 1-3 | 33.51 | 73.80 | 41.34 | 49.55 |
+| Std over seeds | 0.04 | 0.28 | 0.12 | |
+| Delta vs base | +0.96 | +0.03 | +0.40 | +0.46 |
+| Paired p (sign-flip, seed-mean per query) | 0.043 | 0.986 | 0.545 | |
+| Base hybrid (dense+BM25, alpha re-picked on dev) | 33.96 | 74.33 | 42.22 | 50.17 |
+| K=1 hybrid, mean of seeds | 34.39 | 74.98 | 42.39 | 50.59 |
+| Hybrid delta vs base hybrid | +0.43 | +0.65 | +0.18 | +0.42 |
+
+Stage A pick: lr 3e-4, tau 0.05, n_neg 0, 4 epochs; seed-0 macro 49.92 (33.62 / 74.45 / 41.68).
+The stage B seed mean (49.55) is 0.37 below the stage A pick: a direct measure of selection
+optimism on this grid.
+
+Gate: pass (above base on all three; macro 49.55 > 49.09).
+
+Grid observations (96 points, seed 0):
+- Points below base dense: NFCorpus 32, SciFact 39, **FiQA 82**, macro 51. On FiQA the training
+  loss keeps falling while dev nDCG does not follow.
+- tau 0.02 is worse than tau 0.05 on every dataset (mean over points 32.10 / 73.57 / 39.81 vs
+  33.15 / 74.11 / 40.65) and below base on all three; tau 0.05 is at the grid edge, so the optimum
+  may lie outside the grid (phase 3b extends to 0.1).
+- Random negatives (n_neg 256) raise the training loss scale and did not win the pick.
+
+Stage B training loss (seed 1): 0.453 -> 0.416 over 4 epochs.
+
+### 5.4 Label-free judge (observational; same run)
+
+Source: `runs/lora_k1_gte.json` `label_free`. 96 (config, epoch) points; best grid point gains
+0.83 macro over base (49.92 - 49.09).
+
+| Judge | Trained the student? | Kendall tau | Spearman rho | tau NFCorpus / SciFact / FiQA | Regret (macro points) |
+|---|---|---|---|---|---|
+| gte | yes (circular) | 0.62 | 0.80 | 0.56 / 0.30 / 0.51 | 0.22 |
+| granite | no (independent) | 0.56 | 0.75 | 0.47 / 0.38 / 0.58 | 0.60 |
+| ensemble | partly | 0.67 | 0.85 | 0.53 / 0.37 / 0.56 | 0.22 |
+
+The independent judge's choice keeps 0.23 of the 0.83 available gain on dev. Judged share of the
+top-10: base 98.0 / 100 / 100; trained adapters 88.6-90.5 / 94.2-95.4 / 95.7-96.1.
+
+### 5.5 Candidate-list evidence (dev)
+
+Source: `runs/fusion_dev.json` (run at `fb3b978`, committed `7c6db02`).
+
+| List | nDCG@10 (N / S / F) | Recall@50 (N / S / F) | Oracle nDCG@10 of top-50 (N / S / F) | Oracle macro |
+|---|---|---|---|---|
+| dense | 32.56 / 73.78 / 40.94 | 16.65 / 95.73 / 62.52 | 58.05 / 95.00 / 68.66 | 73.90 |
+| BM25 | 28.57 / 70.01 / 25.92 | 13.80 / 93.16 / 43.30 | 48.46 / 92.83 / 51.72 | 64.34 |
+| dense+BM25 convex (used) | 33.96 / 74.33 / 42.22 | 17.10 / 99.15 / 63.41 | 58.60 / 99.00 / 69.85 | 75.82 |
+| dense+sparse convex | 34.31 / 73.78 / 42.78 | 17.26 / 95.73 / 64.62 | 58.43 / 95.00 / 70.31 | 74.58 |
+
+Recall is micro (relevant judgments, grade > 0, in the top-50 over all relevant judgments).
+NFCorpus recall@50 is low for every list (13.8-17.3%): its judgments are deep, so the 50-candidate
+teacher target sees a small share of the relevant documents there.
+
+### 5.6 Corpus change (drift), gte teacher (dev)
+
+Source: `runs/drift_gte.json` (run at `4d226f6`, committed `7d8cb07`). Dense over the full
+corpus; mean of seeds 1-3 (each seed has its own snapshot and its own adapter); std in
+parentheses. "snapshot" = adapter trained on the 70% snapshot; "full" = phase 3 adapter of the
+same seed.
+
+| Dataset | Group | Queries (s1/s2/s3) | Base | Snapshot | Full | Snapshot - base |
+|---|---|---|---|---|---|---|
+| NFCorpus | old | 316 / 315 / 319 | 24.97 (1.09) | 25.44 (1.38) | 25.78 (1.38) | +0.47 |
+| NFCorpus | new | 295 / 297 / 284 | 14.75 (1.08) | 15.32 (1.05) | 15.38 (1.47) | +0.57 |
+| SciFact | old | 65 / 73 / 71 | 71.43 (2.58) | 71.13 (3.69) | 71.20 (3.58) | -0.30 |
+| SciFact | new | 40 / 34 / 35 | 73.42 (3.96) | 75.11 (6.31) | 75.58 (7.05) | +1.69 |
+| FiQA | old | 407 / 423 / 423 | 37.57 (1.43) | 37.37 (1.02) | 37.72 (0.95) | -0.20 |
+| FiQA | new | 267 / 258 / 255 | 33.88 (1.85) | 33.51 (1.18) | 33.91 (1.17) | -0.36 |
+
+Paired p, snapshot vs base on `new`, per seed: NFCorpus 0.122 / 0.352 / 0.358; SciFact 0.666 /
+0.387 / 0.280; FiQA 0.852 / 0.946 / 0.208. No question was dropped; filtered list length 34.6-35.2.
+
+Reading: on new documents the snapshot adapter tracks the full-corpus adapter closely (within
+0.06 on NFCorpus, 0.47 on SciFact, 0.40 on FiQA), so not seeing the new documents costs little;
+but neither adapter is reliably better than the base (no p < 0.1; SciFact std 4-7 points on 34-40
+questions). Inconclusive, and limited by the weak phase 3 student. Old and new groups are not
+comparable in absolute value (different questions and judgments). Peak VRAM 1.27 GB; device not
+recorded in the JSON.
+
+### 5.7 Pending results
+
+#### Phase 3 with the registered main teacher (gte + granite ensemble)
+
+Source: `runs/lora_k1_ensemble.json` (run at `7c6db02` on a Kaggle T4, committed in `be19465`;
+31 min; peak VRAM 1.28 GB as allocator-reserved + 0.25 GB allowance, device used at the end of the
+run 1.16 GB; peak RAM 3.55 GB measured as a true peak after the Linux fix; `missing_pairs` 0
+everywhere).
+
+| System (dev nDCG@10) | NFCorpus | SciFact | FiQA | Macro |
+|---|---|---|---|---|
+| Base dense | 32.56 | 73.78 | 40.94 | 49.09 |
+| K=1 dense, mean of seeds 1-3 | 32.99 | 75.27 | 40.49 | 49.58 |
+| Sample std over seeds | 0.15 | 0.99 | 0.33 | |
+| Difference to base | +0.43 | +1.50 | -0.45 | +0.49 |
+| Paired sign-flip p (dense) | 0.243 | 0.261 | 0.497 | |
+| Base hybrid (dense + BM25) | 33.96 | 74.33 | 42.22 | 50.17 |
+| K=1 hybrid, mean of seeds | 33.98 | 76.19 | 41.74 | 50.64 |
+
+- Stage A pick: lr 1e-3, tau 0.02, n_neg 256, 5 epochs. Its stage A macro was 50.42; with fresh
+  seeds it is 49.58, so 0.84 points of the selected point were selection luck (winner's curse).
+- Gate: passed by the rule (above base on NFCorpus and SciFact and on the macro), with no
+  significant difference on any dataset. On FiQA the student is below base, and 66 of the 96
+  stage A points are below base too.
+- A better teacher did not give a better student: macro +0.49 with the ensemble vs +0.46 with gte
+  alone, although the ensemble reranks the top-50 better than gte on all three datasets
+  (35.69 / 77.32 / 49.19 vs 34.25 / 75.93 / 49.10, `runs/teacher_dev.json`). This supports C7
+  (the student, not the teacher, is the bottleneck).
+- Label-free judge over the 96 points: Kendall tau 0.60 (gte), 0.53 (granite), 0.60 (ensemble);
+  regret 0.40 / 0.41 / 0.41 of the 1.33 gain of the best grid point over base. No judge is
+  independent here, since both teachers trained the student.
+
+> TODO: fill from `runs/lora_3b_gte.json` (`run.py lora-3b --teachers gte`): report-half table per
+> arm (base, k1, wise, capacity, twostage, memory_base, memory_trained) with seed mean and std,
+> select-half macro, picks, p vs base and vs k1, `checks` (wise lambda 0/1 max abs diff, capacity
+> LoRA modules and trainable parameters, memory lambda 0 check), `missing_pairs`, peak memory.
+
+> TODO: once both exist, `drift --teachers ensemble` and `lora-3b --teachers ensemble` if run.
+
+---
+
+## 6. Diagnostics (dev only, scratch scripts, not yet reproducible commands)
+
+These were run on CPU after phase 3, on the dev split, with selection on the same dev data. They
+are **optimistic** and are **not results of the method**. The scripts live outside the repo
+(`diag_free_query.py`, `diag_fit.py`, `diag_crossdomain.py`, `diag_fusion.py`); their outputs
+were not saved to files. Numbers below come from the working-session record **[diag]**.
+
+### 6.1 Free query vector per dev question (`diag_free_query.py`)
+- **What it does:** base model (untrained adapter, seed 0). For each dataset, builds the dev
+  questions' candidate lists and gte scores (from the teacher-dev cache) via `experts.prepare`,
+  then fits one free vector per dev question, initialised at its base embedding, with Adam (lr
+  3e-3, 500 steps) on the phase 3 KL loss over its 50 candidates. Settings tried (tau, T, n_neg):
+  (0.05, 1, 0), (0.05, 1, 256), (0.05, 0.3, 0), (0.1, 1, 0), (0.02, 1, 0). At steps 20, 100 and
+  500 it scores the normalised vectors with the real dev labels over the full corpus, and prints
+  the share of the top-10 inside the candidate pool and the mean cosine to the base embedding.
+  Random negatives are uniform over the corpus, masked if they are a question's own candidate.
+- **Result [diag]:** with tau 0.05, T 1, 256 random negatives: +3.05 / +2.12 / +8.48 (read after 500 Adam steps) over base
+  dense (FiQA reaches ~49.4, the gte rerank level of 49.10). Without random negatives, the vectors
+  drift out of the judged pool and the gain decays with more steps (NFCorpus +1.81 at step 20 to
+  -0.08 at step 500).
+- **Caveats:** transductive (uses the teacher on the dev questions themselves); which of the three
+  steps the reported numbers were read at is not recorded here, so pick-the-best-step optimism
+  may apply. It is an upper-bound probe for query-only adaptation with this teacher, not a method.
+- **Conclusion:** the frozen document index is not the ceiling at this scale.
+
+### 6.2 Under- or overfitting of the phase 3 student (`diag_fit.py`)
+- **What it does:** distillation loss (model in eval mode, no dropout, tau 0.05, T 1, no random
+  negatives, gte targets over the 50 candidates) of the base model and of the phase 3 seed-1
+  adapter (`cache/adapters/k1_gte_seed1`), on the train questions and on the dev questions. Uses
+  only cached teacher pairs (CPU candidate lists can differ at the rank-50 boundary).
+- **Result [diag]:** loss reduction adapter vs base, NFCorpus / SciFact / FiQA: train -17.7% /
+  -29.4% / -15.4%; dev -14.4% / -20.2% / -12.0%. Free vectors (6.1) cut the loss by more than 90%.
+- **Conclusion:** the student underfits its own training objective, and what it does learn
+  transfers to dev (dev reduction is 69-81% of the train reduction). Absolute loss values are not
+  recorded here.
+
+### 6.3 Cross-domain ideas (`diag_crossdomain.py`)
+- **Setup:** base model, gte teacher, dev split; deltas vs base dense nDCG@10. Train questions
+  whose 50 CPU-built candidates are not all in the cache are skipped. A free vector per train
+  question is fitted (Adam 3e-3, 60 steps, tau 0.05, 256 random negatives, chunks of 512 sharing
+  one draw of negatives); residual = free vector minus base embedding.
+- **kNN memory (from kNN-LM / kNN-MT):** a dev question takes its k nearest train questions by
+  base cosine, weights them by softmax(sim / 0.05), and moves its embedding by lambda times the
+  weighted residual sum, then renormalises. Grid k {5, 20, 50} x lambda {0.25, 0.5, 1.0}, for a
+  pooled log (three datasets) and a same-dataset log.
+  - **Result [diag]:** pooled, k = 50, lambda = 0.25: +0.75 / +0.47 / +0.49 (macro +0.57), vs the
+    trained phase 3 LoRA +0.96 / +0.03 / +0.40 (macro +0.46, `runs/lora_k1_gte.json`).
+    Same-dataset log: similar on NFCorpus and FiQA, better on SciFact (+0.71 vs +0.47 at this
+    setting; best SciFact +0.93); in the pooled log SciFact inherits NFCorpus neighbours.
+  - **Caveat:** k = 50, lambda = 0.25 was picked after seeing the whole grid on the full dev
+    (k in {5, 20, 50} x lambda in {0.25, 0.5, 1.0}), so it is selected on dev. It is the setting
+    that is positive on all three datasets, not the best per dataset.
+- **Vector Rocchio PRF (Li et al. 2108.11044):** new query = a * q + (1 - a) * mean of the base
+  top-k document embeddings, k {3, 5, 10} x a {0.9, 0.7, 0.5}.
+  - **Result [diag]:** best +0.22 / -0.04 / +0.51 depending on settings, often negative. Kept only
+    as a baseline.
+- **CSLS-style hubness correction (Balance Act 2310.11612 and querybank normalisation):** score(q,
+  d) - g * mean of d's top-10 similarities to the same-dataset train-question bank, g {0.25, 0.5,
+  1.0}.
+  - **Result [diag]:** +0.70 on NFCorpus at g = 0.25, down to -6.6 (SciFact) and -8.8 (FiQA).
+    Discarded.
+
+### 6.4 Fusion check (`diag_fusion.py`)
+Same computation as `run.py fusion-dev`; now a repo command. Cite `runs/fusion_dev.json`
+(section 5.5), not the scratch script.
+
+### 6.5 Recommendation before citing any diagnostic in a paper
+
+| Diagnostic | Make it a repo command? | Why |
+|---|---|---|
+| 6.1 free query vectors | **yes**, e.g. `run.py free-ceiling`, report half only, fixed step and setting chosen on select | it is the key argument that the frozen index is not the ceiling (C7) |
+| 6.2 loss reduction train vs dev | **yes**, small; record absolute losses too | supports "underfit, not overfit" |
+| 6.3 memory | already covered by the `memory` arm of `lora-3b` (report half) | cite the 3b result instead |
+| 6.3 Rocchio, CSLS | optional, as a negative-results table with fixed small grids on the select half | reviewers will ask why simple query-side baselines were not used |
+| 6.4 fusion | done (`fusion-dev`) | - |
+
+---
+
+## 7. Threats to validity
+
+### 7.1 Selection on dev and winner's curse
+- Dev has been used for alpha, teacher choice, phase 3 grid and gate, the label-free judge, and
+  all diagnostics. Phase 3's stage B (fresh seeds) already shows 0.37 macro of optimism relative
+  to the stage A pick.
+- From phase 3b on, select and report halves reduce this, but `k1` (and `wise`, `memory_trained`
+  built on it) were selected on the whole dev, which contains the report half. The memory grid,
+  the free-vector fit settings and tau {0.05, 0.1} were set after whole-dev diagnostics.
+- The test split will be used once in phase 7; only that number should carry claims.
+
+### 7.2 Small samples
+- SciFact dev has 100 questions (50 per half); the drift `new` group has 34-40 SciFact questions.
+  Seed std on SciFact (0.28 in phase 3, 4-7 in drift) is of the same order as the effects.
+- 36 descriptive p-values in 3b with no multiplicity correction.
+
+### 7.3 SciFact dev is carved from train
+It is a random sample of the original train questions, not an independent split. It may be
+easier or closer to the training distribution than the official test.
+
+### 7.4 Teacher contamination
+The granite card does not itemise all training data; the three datasets are not among the named
+sources, but this is unconfirmed **[README]**. If granite saw these datasets' labels, the
+"label-free" claim weakens for any ensemble result. gte's training data should be checked the same
+way before the paper (not recorded in the repo). MiniLM is MS MARCO-trained.
+
+### 7.5 Non-determinism and hardware differences
+- CUDA training is not bitwise reproducible; stage A points move by ~0.1 between reruns
+  **[README]**. Seed std is therefore a lower bound on run-to-run variation.
+- Candidate lists rebuilt on CPU vs GPU, or on different GPUs, can differ at the rank-50
+  boundary (2 of 275,000 FiQA train pairs on CPU; 1 of 88,000 checked on the T4) **[README]**.
+  CPU diagnostics skip or drop such pairs.
+- Labels come from two GPUs (GTX 1650 and T4): same-pair score differences up to 1.4e-5
+  **[README]**; negligible for z-scores but worth one sentence in the paper.
+- Phase 3 and labels ran on the T4, phase 2a on the GTX 1650; the run JSONs do not record the GPU
+  name, so device provenance relies on the README.
+
+### 7.6 Memory measurements
+- Peak RAM in `label_train_*.json` and `lora_k1_gte.json` (Kaggle, before `4412c02`) is end-of-run
+  RSS, not peak. The 8 GB check could have missed a transient peak in those runs.
+- The VRAM cap includes a fixed 0.25 GB allowance for the CUDA context measured on the GTX 1650;
+  on the T4 the true context may differ, so the effective cap there is approximately, not exactly,
+  2 GB until `device_used_gb - reserved_now_gb` is checked in a post-fix run.
+- `teacher_dev.json` peak VRAM (0.25 GB) is not a measurement (scores read from cache).
+
+### 7.7 Pre-audit runs
+`lora_k1_gte.json` (run at `bfcbefd`) predates the strict cache: missing teacher pairs, if any,
+were silently scored on the T4 and the count is not recorded. It also has no adapter sha256; the
+3b run will record the hash it sees, but cannot prove it is the adapter that produced the phase 3
+numbers. Rerunning `lora-k1 --teachers gte` at a post-audit commit would close this.
+
+### 7.8 Throughput bookkeeping
+At `67ef80d` throughput rows carried no GPU name. In `runs/label_train_gte.json` the NFCorpus and
+SciFact rates (13.3, 13.9 pairs/s) are the earlier GTX 1650 rows, and the FiQA rate (43.7) mixes
+6,144 pairs scored before the T4 run (268,835 new of 274,979). In `label_train_granite.json`,
+SciFact shows 35,050 new of 35,250 scored: 200 pairs were already in the cache, origin not
+recorded. Only matters for compute-cost statements.
+
+### 7.9 Label-free judge limits
+Pseudo-qrels cover only the 50 candidates (unjudged documents count as 0, favouring systems near
+the base); grades come from a fixed z-to-grade rounding; the candidate list depends on alpha
+picked with dev labels; the gte judge is circular in the gte run.
+
+### 7.10 Drift approximation
+Snapshot lists are filtered full-corpus lists (BM25 statistics and alpha saw the whole corpus),
+so the drift experiment is milder than a true snapshot index. Each seed draws a different
+snapshot, so std mixes training and sampling variance.
+
+### 7.11 Comparability with published numbers
+Published tier numbers come from papers and model cards (the plan) and were not re-run here,
+except BM25, bge-small and doc-v3-distill (phase 1). The hybrids are compared with single models
+in the tier table; that is not like for like.
+
+### 7.12 Literature numbers used for design
+Several design numbers in the plan's evidence table are not confirmed from abstracts (section 8),
+and two of the cited works (Molavi et al. 2606.31413; Lee et al. 2602.04998) are about LLM
+fine-tuning or reasoning, not retrieval. They justify design choices, not claims.
+
+### 7.13 Scope
+Three small English datasets, one 33M base model, two 150M teachers. The plan's joint-corpus
+evaluation, which is the closest to the enterprise setting, is not implemented.
+
+---
+
+## 8. Related work map
+
+Titles, first authors and years were checked against the arXiv abstract pages (arXiv API, ids
+only). "Claim used" is what this project relies on; "Status" says whether that claim is visible in
+the abstract.
+
+### 8.1 Query-side, index-preserving adaptation
+| Work | Claim used | Status |
+|---|---|---|
+| Succeeding at Scale: Enterprise Retrieval Benchmark Construction and Index-Preserving Query Adaptation for Multi-Tenant Search (Jain et al., 2026, 2601.04646) | query-only PEFT with fixed document indices is a good quality/efficiency trade-off on SciFact and FiQA; motivated by unlabelled query logs in multi-tenant search | setting and qualitative claim verified; the plan's "0.02-0.045 loss vs tuning both towers" and "566M and up" not in the abstract |
+| RouterRetriever: Routing over a Mixture of Expert Embedding Models (Lee et al., 2024, 2409.02685) | routing over domain experts beats MSMARCO-trained (+2.1 nDCG@10) and multi-task models (+3.2) on BEIR; experts added or removed without training | +2.1 / +3.2 verified; "7 datasets", query-side LoRA experts and the centroid-vs-learned-router and oracle gaps not verified from the abstract |
+| Align Then Adapt: Label-Efficient Adapter Learning for Asymmetric Dense Retrieval (Maekawa et al., 2026, 2604.03403) | query-side adapter, re-index-free, with few labels; closest prior for the output-vector adapter extension | verified (up to +8.2 / +12 nDCG@10 on MAIR) |
+| Query Drift Compensation (Goswami et al., 2025, 2506.00037) | updated query embeddings can be projected back to an old index to avoid re-indexing in continual learning | verified; related to the drift extension |
+| ANCE-PRF (Yu et al., 2021, 2108.13454) | a query encoder that reads PRF documents, keeping the document index unchanged; trained with labels | verified |
+
+### 8.2 Pseudo-labelling and distillation
+| Work | Claim used | Status |
+|---|---|---|
+| GPL (Wang et al., 2021, 2112.07577) | cross-encoder pseudo-labels adapt dense retrievers without labels, up to +9.3 nDCG@10 | verified |
+| EmbedDistill (Kim et al., 2023, 2301.12005) | embedding matching to teacher geometry is a stronger signal than score distillation; basis of the `twostage` arm | verified (qualitative) |
+| NV-Retriever (Moreira et al., 2024, 2407.15831) | strong teacher and false-negative removal in mining matter | qualitative claim verified; the plan's "+4.5 nDCG@10" not in the abstract |
+
+### 8.3 PEFT choices and robust fine-tuning
+| Work | Claim used | Status |
+|---|---|---|
+| Back to Basics (Lee et al., 2023, 2311.09765) | LoRA-style PEFT improves out-of-domain BEIR generalisation of dense encoders | qualitative claim verified; the plan's "+1.6 to +2.7 vs full fine-tuning" not in the abstract |
+| Learning Rate Matters: Vanilla LoRA May Suffice (Lee et al., 2026, 2602.04998) | LoRA variants within 1-2% of vanilla once LR is tuned | verified, but on LLM tasks, not retrieval |
+| WiSE-FT, Robust fine-tuning of zero-shot models (Wortsman et al., 2021, 2109.01903) | interpolating zero-shot and fine-tuned weights improves robustness; basis of the `wise` arm | verified (vision) |
+| LP-FT, Fine-Tuning can Distort Pretrained Features (Kumar et al., 2022, 2202.10054) | full fine-tuning distorts features and hurts OOD; staged training helps | verified (vision); used as motivation for staged/two-stage training |
+
+### 8.4 Mixtures, routing and expert libraries
+| Work | Claim used | Status |
+|---|---|---|
+| DESIRE-ME (Kasela et al., 2024, 2403.13468) | MoE over domain-specialised retrievers with a gating network helps open-domain QA (up to +12% nDCG@10) | verified; the plan's use ("fallback to base preserves out-of-domain queries") is an interpretation, not in the abstract |
+| Towards Modular LLMs by Building and Reusing a Library of LoRAs (Ostapenko et al., 2024, 2405.11157) | clustering by adapter similarity (MBC) beats clustering by data; Arrow routing | verified qualitatively; the plan's "1 point" figure not in the abstract; LLM setting |
+| Learning to Select, Not Relearn: Hard-Routed Mixtures of Reasoning LoRAs (Molavi et al., 2026, 2606.31413) | hard top-1 routing over frozen LoRA experts | verified as hard routing in LLM reasoning (per token); the plan's "centroid beats learned router by ~3 points, oracle 8 points above" is not in the abstract and should be re-sourced |
+| SAML (Zhao et al., 2024, 2406.19706) | mixture of LoRA experts for speaker adaptation of compressed ASR | verified; cross-field analogue for per-cluster experts |
+| HyperTTS (Li et al., 2024, 2404.04645) | hypernetwork-generated adapters conditioned on speaker representations | verified; analogue for conditioning experts (the plan keeps hypernetworks out of scope) |
+| STEM (Su et al., 2023, 2308.13537) | shared plus task-specific embeddings against negative transfer in multi-task recommendation; context for MMoE / PLE | verified; MMoE, PLE, DeepSeekMoE shared experts and cluster adaptive training (speech) need their own citations (not yet sourced) |
+
+### 8.5 Fusion
+| Work | Claim used | Status |
+|---|---|---|
+| An Analysis of Fusion Functions for Hybrid Retrieval (Bruch et al., 2022, 2210.11934) | convex combination beats RRF in and out of domain; sample-efficient tuning of its one parameter | verified; "on every dataset" and the oracle +0.04-0.09 for per-cluster weights not in the abstract |
+| The Fusion Tax (Chauhan and Agarwal, 2026, 2610.30612) | fusion hurts a sizeable share of queries; dense-weighted interpolation is the best method; RRF taxes more when dense is clearly stronger | verified; the plan's "FiQA MiniLM 0.369 to 0.400" not in the abstract. Our phase 1 RRF-on-FiQA drop (36.30 vs dense 40.35) is consistent with it |
+| BM25S (Lu, 2024, 2407.03618) | BM25 reference numbers (Table 3) | title verified; table values used as published in `run.py` |
+
+### 8.6 Non-parametric memory and pseudo-relevance feedback
+| Work | Claim used | Status |
+|---|---|---|
+| Nearest Neighbor Machine Translation (Khandelwal et al., 2020, 2010.00710) | a datastore of cached examples queried by kNN adapts a frozen model to domains without training | verified; basis of the `memory` arm |
+| Adaptation Approaches for Nearest Neighbor Language Models (Bhardwaj et al., 2022, 2211.07828) | adapting kNN-LMs with an adaptation datastore and rescoring beats parametric-only adaptation | verified |
+| Pseudo Relevance Feedback with Deep Language Models and Dense Retrievers (Li et al., 2021, 2108.11044) | vector PRF helps dense retrievers when the query keeps most weight and feedback is shallow | verified; our Rocchio diagnostic was weak and often negative |
+
+### 8.7 Hubness
+| Work | Claim used | Status |
+|---|---|---|
+| Balance Act (Wang et al., 2023, 2310.11612) | query and gallery banks reduce hubness in cross-modal retrieval | verified; our CSLS-style variant hurt SciFact and FiQA badly |
+
+### 8.8 Label-free selection and gating
+| Work | Claim used | Status |
+|---|---|---|
+| Selecting which Dense Retriever to use for Zero-Shot Search (Khramtsova et al., 2023, 2309.09403) | choosing a retriever without labels is hard; standard unsupervised performance estimation transfers poorly | verified; context for extension 1 |
+| LARMOR (Khramtsova et al., 2024, 2402.04853) | LLM-generated pseudo queries and labels rank dense retrievers without labels | verified |
+| DenseQuest (Khramtsova et al., 2024, 2407.06685) | system for label-free retriever selection | verified |
+| Per-Query Gating of LLM Rerankers for Multi-Hop Retrieval (Bacellar, 2026, 2609.22880) | a learned per-query gate with a fallback, selection inside the training fold, pre-registered rule, harmful skips reported | verified; methodological model for per-query expert-vs-base gating and for reporting harmful cases |
+| BalanceRAG (Jia et al., 2026, 2605.20084) | joint risk-calibrated thresholds for cascades | verified; possible tool for calibrating the "fall back to base" threshold; relevance is indirect |
+
+### 8.9 Benchmarks and models (citations to add)
+BEIR, MTEB, bge-small-en-v1.5, gte-reranker-modernbert-base, granite-embedding-reranker-english-r2,
+opensearch neural sparse doc-v3-distill, NV-Embed-v2: cited via model cards or papers in the plan;
+ids not yet recorded in the repo.
+
+---
+
+## 9. Reproducibility
+
+### 9.1 Commands
+
+```
+uv sync
+uv run pytest                                  # CPU: CUDA_VISIBLE_DEVICES=-1, two GPU tests then fail by design
+uv run python run.py baselines                 # phase 1 -> runs/baselines.json (evaluates TEST)
+uv run python run.py teacher-dev               # phase 2a -> runs/teacher_dev.json
+uv run python run.py label-train               # phase 2b -> runs/label_train.json (renamed per teacher in the repo)
+uv run python run.py lora-k1 [--teachers gte]  # phase 3 -> runs/lora_k1_<teachers>.json, cache/adapters/k1_*
+uv run python run.py drift [--teachers gte]    # ext. 2 -> runs/drift_<teachers>.json (needs phase 3 outputs)
+uv run python run.py fusion-dev                # -> runs/fusion_dev.json
+uv run python run.py lora-3b [--teachers gte]  # phase 3b -> runs/lora_3b_<teachers>.json (needs phase 3 outputs)
+```
+
+`run.py report` (plan, phase 7: regenerate README tables from `runs/*.json`) does not exist yet.
+
+### 9.2 Environment
+
+- Python 3.12, uv; torch 2.15.0+cu132, sentence-transformers 6.3.0, transformers 5.24.1, peft
+  0.22.0, bm25s 0.3.17, PyStemmer 3.1.0, datasets 5.2.0, pytrec-eval-terrier 0.5.11, numpy 2.5.5,
+  scipy 1.18.1 (`versions` in the run JSONs; `uv.lock`).
+- Pinned hub revisions: datasets in `moe_lora/data.py`; dense and sparse models in
+  `moe_lora/index.py`; teachers in `moe_lora/teacher.py`. Also recorded in
+  `runs/baselines.json` `revisions`.
+- Hardware: local GTX 1650 4 GB, i7-11800H, 31.8 GB RAM (the plan); Kaggle T4 for labelling and
+  phase 3. Caps as in section 2.1 on both.
+
+### 9.3 Kaggle procedure (`kaggle_run.py`)
+
+1. Script notebook with GPU and internet on; attach the private dataset holding `cache/` (teacher
+   sqlite files, embeddings, adapters). The dataset is private and not part of the release.
+2. Set `COMMIT` (the repo commit the numbers will point to) and `COMMAND`.
+3. The script clones the repo at `COMMIT`, copies the cache, runs `uv sync --frozen`, prints
+   `nvidia-smi`, runs the command under a 3 h budget (SIGINT, then SIGKILL after 120 s), prints a
+   sqlite `PRAGMA integrity_check` for every changed sqlite file, and copies changed cache files
+   (with any journal), adapters and `runs/` to the output, also when the command fails.
+4. After each run: download the output, check sqlite integrity and pair counts against the local
+   cache, merge into the local `cache/`, upload a new dataset version, commit `runs/*.json`.
+   Teacher scores are committed every 2,048 pairs, so an interrupted labelling run resumes.
+
+### 9.4 Where things live and how numbers trace
+
+- `cache/` (git-ignored): `teacher__<model>__<rev12>__512__<precision>.sqlite` (scores keyed by
+  sha1 of question text + NUL + document text, plus a throughput table), dense document
+  embeddings `*.npy` and sparse `*.npz` keyed by model revision, max length and document texts,
+  adapters under `cache/adapters/`.
+- Run provenance:
+
+| File | `git_commit` in file | Committed in | Device |
+|---|---|---|---|
+| `runs/baselines.json` | `b21eca6` | `f60b4d1` | local (chronology; not recorded) |
+| `runs/teacher_dev.json` | `30dd330` | `b804e9e` | GTX 1650 **[README]** |
+| `runs/label_train_gte.json` | `67ef80d` | `2abdb00` | T4 for FiQA; NFCorpus and SciFact earlier on the GTX 1650 (no run file) |
+| `runs/label_train_granite.json` | `67ef80d` | `2abdb00` | T4 **[README]** |
+| `runs/lora_k1_gte.json` | `bfcbefd` | `9989883` | T4 **[README]** |
+| `runs/drift_gte.json` | `4d226f6` | `7d8cb07` | not recorded |
+| `runs/fusion_dev.json` | `fb3b978` | `7c6db02` | not recorded |
+
+All recorded `git_dirty` are false. Recommendation: record the GPU name in every run JSON.
+
+- Numbers in this log that are **not** in `runs/*.json` (source in brackets): the six diagnostic
+  groups of section 6 [diag]; CUDA rerun variation ~0.1 [README]; cross-GPU score difference
+  1.4e-5 over 296k pairs [README]; rank-50 boundary differences (2 of 275k on CPU, 1 of 88k on
+  T4) [README]; CUDA context ~0.1 GB on the GTX 1650 [README]; fp16 Spearman > 0.9999 (JSON shows
+  1.0 rounded) [README]; ~14 h to label train on the GTX 1650 [README]; published tier numbers
+  [the plan]; device of each run [README].
+
+---
+
+## 10. Open questions and next steps
+
+### 10.1 Immediate
+1. Fill 5.7 from `runs/lora_k1_ensemble.json` (main teacher) and `runs/lora_3b_gte.json`.
+2. Pick the phase 4 student from 3b on the `select` half only; state the choice before looking at
+   `report` comparisons for phase 4.
+3. Turn diagnostics 6.1 and 6.2 into repo commands (section 6.5).
+4. Consider rerunning `lora-k1 --teachers gte` at a post-audit commit (strict cache, hashes, true
+   RAM peak, device recorded).
+5. Decide sign-flip vs bootstrap for phase 7 and fix the significance rule across phases.
+
+### 10.2 Plan phases 4-7
+- **Phase 4 (MoE):** k-means of the logged questions in base space (K chosen on dev), one expert
+  per cluster, hard nearest-centroid routing with fallback to base. Controls: random clusters with
+  the same K, oracle router, soft mixture of the top-2 experts, merged weights (linear, TIES).
+  Design additions: shared expert + per-cluster residual experts; cold start of a new cluster as
+  weights over existing experts. Gate: MoE beats K=1 on dev with a paired test.
+- **Phase 5:** reassign questions to the expert the teacher prefers and retrain (1-2 rounds;
+  motivated by Ostapenko et al.); per-cluster fusion weight; DoRA flag. Measure only.
+- **Phase 6 (growth):** start from FiQA questions only, then SciFact and NFCorpus arrive. Gate: a
+  new expert is born on its own, FiQA does not drop, new domains rise.
+- **Phase 7:** one test run, ablation table, paired tests, README tables generated from
+  `runs/*.json` (`run.py report`, to be written), every number traceable.
+
+### 10.3 Approved extensions
+- Label-free judge: repeat with the ensemble run; consider a judge that also grades documents
+  outside the candidates.
+- Corpus change: repeat with the best 3b student; consider a true snapshot index (rebuilt BM25 and
+  fusion) to remove the approximation.
+- Output-vector adapter (last): low-rank correction on the output embedding vs in-weights LoRA on
+  the same bge-small, CPU; internal product data stays out of the paper, repo and Kaggle.
+
+### 10.4 Open research questions
+- Is the remaining gap to the free-vector ceiling (6.1) a capacity, optimisation or objective
+  problem? 3b's `capacity` vs `twostage` arms are designed to separate these.
+- Does a non-parametric memory of past questions match or complement a trained adapter (3b
+  `memory_base` vs `memory_trained`)? If the memory alone is competitive, the MoE story changes:
+  growth could be adding to a memory rather than training experts.
+- Why does FiQA resist (82 of 96 grid points below base) while the free-vector ceiling is largest
+  there (+8.48)?
+- Teacher optimisations 2 (top-100) and 3 (teacher + fusion as target) remain untried as training
+  targets; the owner's rule only triggers them if the teacher becomes the ceiling, which the
+  current evidence does not show.
+- The joint three-corpus index (the plan's enterprise simulation) is not implemented; routing and
+  growth are more realistic there.
