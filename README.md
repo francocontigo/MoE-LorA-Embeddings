@@ -92,3 +92,43 @@ onde as fases seguintes as leem. Leva cerca de 14 horas. Se for interrompido, ro
 de novo retoma de onde parou: só os pares que faltam vão para a GPU. Grava `runs/label_train.json`
 (pares, vazão, pico de VRAM por professor, pico de RAM). O pico de VRAM é o do último processo:
 depois de uma retomada ele cobre só os pares que faltavam.
+
+## Um LoRA generalista, K=1 (fase 3)
+
+```
+uv run python run.py lora-k1                  # professor: conjunto gte + granite
+uv run python run.py lora-k1 --teachers gte   # ablação: só o gte
+```
+
+Treina um único adaptador LoRA na torre de consulta do `bge-small-en-v1.5` com as perguntas de
+treino dos três datasets (`moe_lora/experts.py`) e compara com o modelo base no dev. O teste não
+entra: nenhuma pergunta de teste é buscada nem avaliada.
+
+- Rótulos: as notas dos professores (lidas do cache da fase 2b) sobre o top-50 da fusão de cada
+  pergunta de treino, z-normalizadas por pergunta; no conjunto, a média dos professores é
+  z-normalizada de novo, para o alvo ter a mesma nitidez com um ou dois professores.
+- Aluno: LoRA rank 8, alpha 16, em `query` e `value`, sem dropout no LoRA, fp32. O embedding da
+  consulta segue o mesmo caminho do denso base (prompt, CLS, normalizado), então um adaptador sem
+  treino reproduz o modelo base exatamente. Os embeddings dos documentos são os do cache, fixos.
+- Perda: KL entre a distribuição do professor (softmax das notas z, T = 1) e a do aluno (softmax
+  do produto escalar com os 50 candidatos, temperatura tau). Opcionalmente, `n_neg` documentos
+  aleatórios do mesmo corpus por lote entram como negativos com probabilidade 0 no professor.
+- Otimização: AdamW, lote 32 (cada lote de um só dataset, ordem dos lotes embaralhada a cada
+  época), aquecimento linear em 10% da primeira época e taxa constante depois.
+- Avaliação no dev: só denso (top-1000 sobre o cache) a cada época da grade; no modelo base e no
+  estágio B também o híbrido com BM25 (peso convexo escolhido no dev, como nos baselines). O modelo
+  base é medido no mesmo run, pelo mesmo código.
+- Estágio A, semente 0: grade lr {1e-4, 3e-4, 1e-3} x tau {0,02; 0,05} x n_neg {0, 256}, 8 épocas.
+  Escolhe (lr, tau, n_neg, épocas) pela melhor média dos três datasets no dev, só denso.
+- Estágio B: a escolha com as sementes 1, 2 e 3, diferentes da semente da grade, para que nenhuma
+  rodada do portão seja a que a seleção escolheu. Reporta cada semente, média e desvio por dataset,
+  e o p-valor de um teste pareado de sinais aleatórios (10.000 permutações) por pergunta contra o
+  denso base.
+- Portão, fixado antes de rodar: a média das sementes no dev, só denso, acima do denso base em pelo
+  menos 2 dos 3 datasets e a média dos três acima da do base. Os p-valores são informativos.
+- Os três adaptadores do estágio B ficam em `cache/adapters/k1_<professores>_seed<i>/` (formato
+  PEFT), como controle da fase seguinte. Grava `runs/lora_k1_<professores>.json`.
+
+Os testes rodam sem GPU com `CUDA_VISIBLE_DEVICES=-1`; nesse caso `test_cuda_available` e
+`test_vram_cap` falham por não haver GPU, o que é esperado. Os professores continuam presos à CUDA:
+sem GPU, uma nota que falte no cache dá erro em vez de ser calculada na CPU.

@@ -16,7 +16,7 @@ PUBLISHED = {
 }
 GATED = ["bm25", "dense"]
 TOLERANCE = 0.5
-LIBS = ["torch", "sentence-transformers", "transformers", "bm25s", "PyStemmer", "datasets", "pytrec-eval-terrier", "numpy", "scipy"]
+LIBS = ["torch", "sentence-transformers", "transformers", "bm25s", "PyStemmer", "datasets", "pytrec-eval-terrier", "numpy", "scipy", "peft"]
 
 
 def baselines():
@@ -246,11 +246,114 @@ def label_train():
         json.dump(out, f, indent=1)
 
 
+K1_SEEDS = [1, 2, 3]  # not the stage A seed: no gate run is the one the selection picked
+K1_TEACHERS = {"ensemble": None, "gte": ["Alibaba-NLP/gte-reranker-modernbert-base"]}  # None: teacher.ENSEMBLE
+K1_GATE = ("seed-mean dense-only dev nDCG@10 above the base dense on >= 2 of the 3 datasets AND the macro-average "
+           "above the base macro-average; p-values are reported, not part of the gate")
+
+
+def lora_k1(teachers):
+    """One generalist query LoRA (K=1) distilled from the teachers on the train questions of the
+    three datasets; dev only. Stage A: GRID at seed 0, picks (lr, tau, n_neg, epochs) by the
+    macro-average dense dev nDCG@10. Stage B: the pick with seeds K1_SEEDS. No test query is
+    retrieved or evaluated."""
+    cap_vram()
+    from statistics import mean, stdev
+
+    from moe_lora.data import DATASETS, check_leakage, load
+    from moe_lora.evaluate import paired_randomization
+    from moe_lora.experts import BATCH, EPOCHS, GRID, LORA, T, WARMUP, dev_eval, prepare, student, train
+    from moe_lora.teacher import ENSEMBLE
+
+    members = K1_TEACHERS[teachers] or ENSEMBLE
+    start = t0 = time.time()
+    # git state at the start: the run takes hours and the repo moves on meanwhile
+    out = {"git_commit": _git("rev-parse", "HEAD"), "git_dirty": bool(_git("status", "--porcelain", "-uall", "--", ".", ":!runs")),
+           "teachers": members, "lora": LORA, "settings": {"batch": BATCH, "warmup_first_epoch": WARMUP, "teacher_T": T,
+           "optimizer": "AdamW, constant LR after warmup, weight decay 0", "precision": "fp32",
+           "backbone_dropout": "model.train() during training: bge config dropout active, LoRA dropout 0",
+           "selection": "stage A seed 0, best macro-average dense dev nDCG@10 over every (config, epoch); first wins ties",
+           "std": "sample std over seeds (n-1)", "p_value": "paired sign-flip test, 10000 permutations, seed 0, "
+           "seed-averaged per-query dense dev nDCG@10 vs base dense"},
+           "grid_space": GRID, "epochs_stage_a": EPOCHS, "seeds_stage_b": K1_SEEDS, "gate_rule": K1_GATE,
+           "alpha_candidates": {}, "queries_train": {}, "seconds": {}}
+    sets = {}
+    for name in DATASETS:
+        d = load(name)
+        check_leakage(d["queries"], d["qrels"])
+        sets[name] = prepare(d, name, list(d["qrels"]["train"]), members, f"{name}-train")  # dev used the bare name
+        out["alpha_candidates"][name], out["queries_train"][name] = sets[name]["alpha"], len(sets[name]["texts"])
+        print(name, "ready", flush=True)
+    del d
+    peak_memory()  # fail before the training hours if building the candidates went past the RAM limit
+    out["seconds"]["prepare"] = time.time() - t0
+
+    strip = lambda r: {k: v for k, v in r.items() if k != "per_query"}
+    base = dev_eval(student(0), sets)  # untrained adapter (B = 0): the base model, same code path
+    out["base"], out["base_per_query_dense"] = strip(base), base["per_query"]
+
+    t0 = time.time()
+    out["grid"] = []
+    for cfg in GRID:
+        model = student(0)
+        hist = [{"epoch": e, "loss": loss, **strip(dev_eval(model, sets, hybrid=False))} for e, loss in train(model, sets, epochs=EPOCHS, **cfg)]
+        out["grid"].append({**cfg, "epochs": hist})
+        print(cfg, [round(h["macro_dense"], 2) for h in hist], flush=True)
+    best, best_ep = max(((g, h) for g in out["grid"] for h in g["epochs"]), key=lambda x: x[1]["macro_dense"])
+    cfg = {k: best[k] for k in ["lr", "tau", "n_neg"]}
+    out["pick"] = {**cfg, "epochs": best_ep["epoch"], "macro_dense_stage_a": best_ep["macro_dense"]}
+    out["seconds"]["stage_a"] = time.time() - t0
+
+    t0 = time.time()
+    runs = []
+    for seed in K1_SEEDS:
+        model = student(seed)
+        losses = [loss for _, loss in train(model, sets, epochs=out["pick"]["epochs"], **cfg)]
+        runs.append({"seed": seed, "loss": losses, **dev_eval(model, sets)})
+        model.transformers_model.save_pretrained(f"cache/adapters/k1_{teachers}_seed{seed}")  # PEFT adapter only
+        print("seed", seed, {k: runs[-1][k] for k in ["dense", "hybrid"]}, flush=True)
+    out["seconds"]["stage_b"] = time.time() - t0
+    out["stage_b"] = [strip(r) for r in runs]
+
+    k1, out["per_query_dense_seed_mean"], out["p_value_dense"] = {}, {}, {}
+    for name in DATASETS:
+        for kind in ["dense", "hybrid"]:
+            v = [r[kind][name] for r in runs]
+            k1.setdefault(kind, {})[name] = {"seeds": v, "mean": mean(v), "std": stdev(v)}
+        qids = list(base["per_query"][name])
+        avg = out["per_query_dense_seed_mean"][name] = {q: mean(r["per_query"][name][q] for r in runs) for q in qids}
+        out["p_value_dense"][name] = paired_randomization([avg[q] for q in qids], [base["per_query"][name][q] for q in qids])
+    out["k1"] = k1
+    above = [n for n in DATASETS if k1["dense"][n]["mean"] > base["dense"][n]]
+    macro = mean(k1["dense"][n]["mean"] for n in DATASETS)
+    out["gate"] = {"datasets_above_base": above, "macro_k1": macro, "macro_base": base["macro_dense"],
+                   "pass": len(above) >= 2 and macro > base["macro_dense"]}
+    out["seconds"]["total"] = time.time() - start
+    out.update(peak_memory(check=False))
+    out["versions"] = {lib: version(lib) for lib in LIBS}
+    with open(f"runs/lora_k1_{teachers}.json", "w") as f:
+        json.dump(out, f, indent=1)
+    peak_memory()  # the RAM limit still fails the run, after the results are on disk
+
+    print(f"\n{'dev nDCG@10':<28}" + "".join(f"{n:>10}" for n in DATASETS) + f"{'macro':>10}")
+    for kind in ["dense", "hybrid"]:
+        b, m = [base[kind][n] for n in DATASETS], [k1[kind][n]["mean"] for n in DATASETS]
+        print(f"{'base ' + kind:<28}" + "".join(f"{x:>10.2f}" for x in b) + f"{mean(b):>10.2f}")
+        print(f"{'K=1 ' + kind + ' (seed mean)':<28}" + "".join(f"{x:>10.2f}" for x in m) + f"{mean(m):>10.2f}")
+    print(f"{'p (dense, paired)':<28}" + "".join(f"{out['p_value_dense'][n]:>10.4f}" for n in DATASETS))
+    print("teachers:", teachers, members, "| pick:", out["pick"])
+    print("gate:", "PASS" if out["gate"]["pass"] else "FAIL", "-", K1_GATE)
+    print(f"peak VRAM {out['peak_vram_gb']:.2f} GB, peak RAM {out['peak_ram_gb']:.2f} GB, {out['seconds']['total'] / 60:.0f} min")
+
+
 def _git(*args):
     return subprocess.run(["git", *args], capture_output=True, text=True).stdout.strip()
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["baselines", "teacher-dev", "label-train"])
-    {"baselines": baselines, "teacher-dev": teacher_dev, "label-train": label_train}[parser.parse_args().command]()
+    parser.add_argument("command", choices=["baselines", "teacher-dev", "label-train", "lora-k1"])
+    parser.add_argument("--teachers", choices=list(K1_TEACHERS), default="ensemble", help="lora-k1 only")
+    args = parser.parse_args()
+    {"baselines": baselines, "teacher-dev": teacher_dev, "label-train": label_train,
+     "lora-k1": lambda: lora_k1(args.teachers)}[args.command]()

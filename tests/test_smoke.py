@@ -99,3 +99,36 @@ def test_check_leakage():
         check_leakage(queries, {**qrels, "test": {"4": {}}})
     with pytest.raises(AssertionError, match="dev query texts appear in train"):
         check_leakage(queries, {**qrels, "dev": {"5": {}}})
+
+
+def test_distill_loss():
+    from moe_lora.experts import distill_loss
+
+    z = torch.tensor([[0.0, math.log(3)]])  # teacher probabilities 1/4, 3/4 at T = 1
+    sim = torch.zeros(1, 2)  # student 1/2, 1/2 at any tau
+    kl = lambda p, q: sum(a * math.log(a / b) for a, b in zip(p, q))
+    assert distill_loss(sim, z, 1.0, 0.05).item() == pytest.approx(kl([0.25, 0.75], [0.5, 0.5]), abs=1e-6)
+    assert distill_loss(z * 0.05, z, 1.0, 0.05).item() == pytest.approx(0.0, abs=1e-6)  # same distribution
+    # a negative with teacher probability 0 that the student already ranks far below changes nothing ...
+    far = torch.tensor([[0.0, 0.0, -1e4]])
+    assert distill_loss(far, z, 1.0, 1.0).item() == pytest.approx(kl([0.25, 0.75], [0.5, 0.5]), abs=1e-6)
+    # ... one at the candidates' level takes student mass: higher loss, and the gradient only pushes it down
+    near = torch.tensor([[0.0, 0.0, 0.0]], requires_grad=True)
+    loss = distill_loss(near, z, 1.0, 1.0)
+    assert loss.item() == pytest.approx(kl([0.25, 0.75], [1 / 3, 1 / 3]), abs=1e-6)
+    loss.backward()
+    assert near.grad[0, 2] > 0  # gradient descent lowers the negative's similarity
+    # a masked negative (-inf, a draw that was one of the candidates) is ignored
+    assert distill_loss(torch.tensor([[0.0, 0.0, float("-inf")]]), z, 1.0, 1.0).item() == pytest.approx(
+        kl([0.25, 0.75], [0.5, 0.5]), abs=1e-6)
+
+
+def test_paired_randomization():
+    from moe_lora.evaluate import paired_randomization
+
+    a = [0.1 * i for i in range(30)]
+    assert paired_randomization(a, a) == 1.0
+    p = paired_randomization([x + 0.5 for x in a], a)  # consistent gain on every query
+    assert p == pytest.approx(1 / 10_001)
+    assert paired_randomization([x + 0.5 for x in a], a) == p  # fixed seed
+    assert paired_randomization([0.5, -0.5] * 15, [0.0] * 30) == 1.0  # gains cancel
