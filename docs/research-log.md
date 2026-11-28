@@ -27,7 +27,7 @@ Conventions:
 | 3 | One generalist query LoRA (K=1) | seed mean > base dense on >= 2 of 3, macro > base | **passed** by the rule with both teachers, no significant difference: gte +0.46 macro, ensemble +0.49 | `runs/lora_k1_gte.json` (`9989883`), `runs/lora_k1_ensemble.json` (`be19465`) |
 | ext. 1 | Label-free judge | none (observational) | measured with gte run | `runs/lora_k1_gte.json` |
 | ext. 2 | Corpus change (drift) | none | measured with gte; inconclusive | `runs/drift_gte.json` (`7d8cb07`) |
-| 3b | A better student (arms on dev halves) | none | designed and coded; run pending | `run.py lora-3b` (`fdfd0ce`, `8280011`) |
+| 3b | A better student (arms on dev halves) | none | measured with gte: best memory over capacity +1.16 macro on `report`; ensemble run pending | `runs/lora_3b_gte.json` (`9ec7d0e`) |
 | 4-7 | MoE, reassignment, growth, final test | see plan | not started | the plan |
 | ext. 3 | Output-vector adapter for closed API embeddings | none | not started | the plan |
 
@@ -609,10 +609,47 @@ everywhere).
   regret 0.40 / 0.41 / 0.41 of the 1.33 gain of the best grid point over base. No judge is
   independent here, since both teachers trained the student.
 
-> TODO: fill from `runs/lora_3b_gte.json` (`run.py lora-3b --teachers gte`): report-half table per
-> arm (base, k1, wise, capacity, twostage, memory_base, memory_trained) with seed mean and std,
-> select-half macro, picks, p vs base and vs k1, `checks` (wise lambda 0/1 max abs diff, capacity
-> LoRA modules and trainable parameters, memory lambda 0 check), `missing_pairs`, peak memory.
+#### Phase 3b with the gte teacher
+
+Source: `runs/lora_3b_gte.json` (run at `de17234` on a Kaggle T4, committed in `9ec7d0e`; 44 min;
+peak VRAM 1.61 GB as allocator-reserved + 0.25 GB allowance; peak RAM 3.55 GB; `missing_pairs` 0).
+Dense nDCG@10 on the `report` half of dev (162 / 50 / 250 questions); seed mean ± sample std over
+seeds 1-3 where an arm trains; select-half macro is what drove each pick.
+
+| Arm | NFCorpus | SciFact | FiQA | Macro | Macro - base | Select macro | p vs base (NF / SF / FQ) |
+|---|---|---|---|---|---|---|---|
+| base | 33.48 | 78.12 | 41.27 | 50.96 |  | 47.22 |  |
+| k1 | 35.01 ± 0.17 | 76.44 ± 0.60 | 41.61 ± 0.23 | 51.02 | +0.06 | 48.08 | 0.018 / 0.439 / 0.670 |
+| wise | 34.96 ± 0.17 | 78.45 ± 0.38 | 42.00 ± 0.12 | 51.80 | +0.85 | 48.56 | 0.001 / 0.818 / 0.244 |
+| capacity | 35.13 ± 0.09 | 77.46 ± 0.12 | 42.12 ± 0.24 | 51.57 | +0.61 | 48.25 | 0.002 / 0.702 / 0.272 |
+| twostage | 32.33 ± 0.09 | 78.32 ± 0.56 | 39.62 ± 0.18 | 50.09 | -0.87 | 46.61 | 0.063 / 0.935 / 0.044 |
+| memory_base | 34.30 | 78.77 | 41.87 | 51.65 | +0.69 | 47.70 | 0.013 / 0.603 / 0.033 |
+| memory_trained | 35.75 ± 0.32 | 78.63 ± 0.91 | 41.98 ± 0.68 | 52.12 | +1.16 | 48.59 | <0.001 / 0.755 / 0.351 |
+
+Picks (on `select`): wise lambda 0.5; capacity lr 3e-4, tau 0.05, n_neg 0, **1 epoch**; twostage
+lr 1e-4, 4 epochs; memory_base k 50, lambda 0.25; memory_trained on `capacity` (best trained arm on
+`select`), k 20, lambda 0.25. Checks recorded in the run: wise lambda 1 = k1 and lambda 0 = base
+(max abs diff 0.0 for all seeds); capacity LoRA on 72 modules (no pooler); the k1 adapter sha256s
+match the local files.
+
+Findings:
+- Less adaptation works better: wise picks half of the phase 3 delta (+0.85 macro vs +0.06 for the
+  full k1 adapter), and the larger LoRA is best after a single epoch. Both say the phase 3 student
+  overshoots: what it learns on the 50 candidates transfers to full-corpus retrieval only in a
+  small dose. This refines C7: the student is limited, but more fitting of the current target is
+  not the fix.
+- twostage (regression to per-question free vectors) is worse than base (-0.87 macro): the free
+  vectors are per-question solutions and do not work as targets for a function of the text.
+  Negative result.
+- The non-parametric memory helps without training the encoder (+0.69 over base) and adds on top of
+  the best trained arm: memory over capacity is the best system so far (+1.16 macro).
+- Gains are significant only on NFCorpus (and memory_base on FiQA); the SciFact report half has 50
+  questions. p-values are descriptive (no multiplicity correction).
+- Bias still present on `report` (section 7.1): k1 and wise derive from a full-dev selection; the
+  memory grid, the free-vector settings and the capacity tau grid were fixed after full-dev
+  diagnostics.
+- By the phase rule (best `select` macro), the phase 4 student would be memory over capacity
+  (48.59 vs 48.56 for wise, effectively tied); the decision waits for the ensemble run.
 
 > TODO: once both exist, `drift --teachers ensemble` and `lora-3b --teachers ensemble` if run.
 
