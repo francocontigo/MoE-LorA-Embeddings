@@ -157,8 +157,9 @@ Resultado com o gte como único professor (`runs/lora_k1_gte.json`, nDCG@10 no d
 
 - Escolha do estágio A: lr 3e-4, tau 0,05, sem negativos aleatórios, 4 épocas.
 - Portão: aprovado pela regra (acima do base nos três datasets e na média). O ganho é pequeno e só
-  é significativo no NFCorpus. O professor reordenando o top-50 ganha de 1,4 a 6,4 pontos sobre o
-  híbrido base; o aluno fica com uma fração disso, então o gargalo aqui é o aluno, não o professor.
+  é significativo no NFCorpus. O gte sozinho reordenando o top-50 fica a -0,1, +1,6 e +6,3 pontos
+  do melhor híbrido base (fase 2a); o aluno fica com uma fração disso, então o gargalo aqui é o
+  aluno, não o professor.
 - No FiQA, 82 dos 96 pontos da grade ficam abaixo do base: a perda de treino cai e o nDCG real não
   acompanha. Com tau 0,02 o aluno piora nos três datasets; tau 0,05 é o melhor e está na borda da
   grade, então o ótimo pode estar fora dela.
