@@ -1,3 +1,5 @@
+import sys
+
 import numpy as np
 import psutil
 import pytrec_eval
@@ -8,7 +10,7 @@ VRAM_LIMIT_GB = 2
 RAM_LIMIT_GB = 8
 # ponytail: fixed headroom for the CUDA context and library kernels, which live outside the
 # caching allocator. Measured ~0.1 GB on the GTX 1650 (nvidia-smi before/after init);
-# re-measure on another card.
+# other cards: read device_used_gb - reserved_now_gb in the run JSONs (peak_memory).
 CUDA_CONTEXT_GB = 0.25
 GB = 1024**3
 
@@ -26,13 +28,24 @@ def cap_vram(device=0):
 
 def peak_memory(check=True):
     """Peak VRAM (allocator-reserved plus context headroom) and peak RAM of this process,
-    in GB; raises if RAM went past RAM_LIMIT_GB (check=False only reports)."""
-    mem = psutil.Process().memory_info()
-    ram = getattr(mem, "peak_wset", mem.rss) / GB  # peak_wset exists only on Windows
-    vram = torch.cuda.max_memory_reserved() / GB + CUDA_CONTEXT_GB if torch.cuda.is_available() else 0.0
+    in GB; raises if RAM went past RAM_LIMIT_GB (check=False only reports). Also, at call time,
+    device_used_gb (total - free on the card) and reserved_now_gb (allocator): their difference
+    is the real CUDA context on this card, to check CUDA_CONTEXT_GB against. None without CUDA."""
+    if sys.platform == "win32":
+        ram = psutil.Process().memory_info().peak_wset / GB
+    else:
+        import resource
+
+        ram = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024 / GB  # KB on Linux
+    out = {"peak_vram_gb": 0.0, "peak_ram_gb": ram, "device_used_gb": None, "reserved_now_gb": None}
+    if torch.cuda.is_available():
+        free, total = torch.cuda.mem_get_info()
+        # on a shared GPU (a local display card) device_used also counts the other processes
+        out.update(peak_vram_gb=torch.cuda.max_memory_reserved() / GB + CUDA_CONTEXT_GB, device_used_gb=(total - free) / GB,
+                   reserved_now_gb=torch.cuda.memory_reserved() / GB)
     if check and ram > RAM_LIMIT_GB:
         raise MemoryError(f"peak RAM {ram:.2f} GB > {RAM_LIMIT_GB} GB")
-    return {"peak_vram_gb": vram, "peak_ram_gb": ram}
+    return out
 
 
 def ndcg10(qrels, run):
