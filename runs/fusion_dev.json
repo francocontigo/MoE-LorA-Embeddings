@@ -1,5 +1,5 @@
 {
- "git_commit": "fb3b978c2efeac2c85a5b8dfff758e60c415eee1",
+ "git_commit": "a5449a901a7507a39eb4cb10971b44231700ab49",
  "git_dirty": false,
  "candidates": 50,
  "recall": "micro: relevant (grade > 0) judgments in the top-k over all relevant judgments",
@@ -87,14 +87,110 @@
   }
  },
  "seconds": {
-  "nfcorpus": 26.754719734191895,
-  "scifact": 10.79109811782837,
-  "fiqa": 36.55526685714722
+  "nfcorpus": 27.447031259536743,
+  "scifact": 11.926654815673828,
+  "fiqa": 37.826236963272095
  },
- "peak_vram_gb": 1.23046875,
- "peak_ram_gb": 2.165630340576172,
- "device_used_gb": 1.08099365234375,
- "reserved_now_gb": 0.28515625,
+ "depths": [
+  100,
+  200
+ ],
+ "recall_dev_depth": {
+  "100": {
+   "dense": {
+    "nfcorpus": 22.218316048514676,
+    "scifact": 96.58119658119658,
+    "fiqa": 69.7092084006462
+   },
+   "bm25": {
+    "nfcorpus": 17.12954825101072,
+    "scifact": 95.72649572649573,
+    "fiqa": 50.96930533117932
+   },
+   "dense+bm25_convex": {
+    "nfcorpus": 22.69291615398137,
+    "scifact": 99.14529914529915,
+    "fiqa": 71.5670436187399
+   },
+   "dense+sparse_convex": {
+    "nfcorpus": 22.947793988398665,
+    "scifact": 96.58119658119658,
+    "fiqa": 71.89014539579968
+   }
+  },
+  "200": {
+   "dense": {
+    "nfcorpus": 30.1810511513447,
+    "scifact": 98.2905982905983,
+    "fiqa": 76.49434571890146
+   },
+   "bm25": {
+    "nfcorpus": 21.172438038319566,
+    "scifact": 98.2905982905983,
+    "fiqa": 57.10823909531502
+   },
+   "dense+bm25_convex": {
+    "nfcorpus": 30.866584637018807,
+    "scifact": 99.14529914529915,
+    "fiqa": 78.10985460420032
+   },
+   "dense+sparse_convex": {
+    "nfcorpus": 30.857795746176834,
+    "scifact": 98.2905982905983,
+    "fiqa": 78.10985460420032
+   }
+  }
+ },
+ "oracle_ndcg10_dev_depth": {
+  "100": {
+   "dense": {
+    "nfcorpus": 64.94869644665422,
+    "scifact": 96.0,
+    "fiqa": 74.82323236172364
+   },
+   "bm25": {
+    "nfcorpus": 51.918681948035314,
+    "scifact": 95.83187246372889,
+    "fiqa": 59.270125105467784
+   },
+   "dense+bm25_convex": {
+    "nfcorpus": 65.11266766597724,
+    "scifact": 99.0,
+    "fiqa": 76.17547344716358
+   },
+   "dense+sparse_convex": {
+    "nfcorpus": 64.50556191338104,
+    "scifact": 96.0,
+    "fiqa": 76.77226111872419
+   }
+  },
+  "200": {
+   "dense": {
+    "nfcorpus": 71.5978048236773,
+    "scifact": 98.0,
+    "fiqa": 80.28586466592054
+   },
+   "bm25": {
+    "nfcorpus": 55.28086512279644,
+    "scifact": 98.83187246372889,
+    "fiqa": 64.38128872529524
+   },
+   "dense+bm25_convex": {
+    "nfcorpus": 70.8304108779079,
+    "scifact": 99.0,
+    "fiqa": 82.10155824911487
+   },
+   "dense+sparse_convex": {
+    "nfcorpus": 71.40992934335337,
+    "scifact": 98.0,
+    "fiqa": 81.83724981792436
+   }
+  }
+ },
+ "peak_vram_gb": 0.0,
+ "peak_ram_gb": 2.472858428955078,
+ "device_used_gb": null,
+ "reserved_now_gb": null,
  "versions": {
   "torch": "2.15.0+cu132",
   "sentence-transformers": "6.3.0",

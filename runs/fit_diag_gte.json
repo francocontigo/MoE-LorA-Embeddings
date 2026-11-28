@@ -1,0 +1,198 @@
+{
+ "git_commit": "a5449a901a7507a39eb4cb10971b44231700ab49",
+ "git_dirty": false,
+ "teachers": [
+  "Alibaba-NLP/gte-reranker-modernbert-base"
+ ],
+ "k1_adapter_sha256": {
+  "1": "0891e0520115ed333a239d2632864d059db18638c541c374a502d62d67c0a2b6",
+  "2": "8cb2403e1fe81224171e78cf7473c852e24e5973b60adda3a3151507d89895e3",
+  "3": "cd9a62be9896a907dd2f53f9a723a6fd5ada720121d69602a2a500c10d5aa005"
+ },
+ "taus": [
+  0.05
+ ],
+ "k1_pick_tau": 0.05,
+ "T": 1.0,
+ "settings": {
+  "loss": "experts.distill_loss over the candidates only (no random negatives), model.eval(), no_grad; mean over questions",
+  "train": "prepare on the train questions as phase 3",
+  "dev": "prepare on the dev questions (teacher-dev cache)",
+  "reduction": "(base - adapter) / base"
+ },
+ "questions": {
+  "train": {
+   "nfcorpus": 2582,
+   "scifact": 707,
+   "fiqa": 5500
+  },
+  "dev": {
+   "nfcorpus": 323,
+   "scifact": 100,
+   "fiqa": 500
+  }
+ },
+ "missing_pairs": {
+  "train": {
+   "nfcorpus": 0,
+   "scifact": 0,
+   "fiqa": 2
+  },
+  "dev": {
+   "nfcorpus": 0,
+   "scifact": 0,
+   "fiqa": 0
+  }
+ },
+ "loss": {
+  "base": {
+   "0.05": {
+    "train": {
+     "nfcorpus": 0.4327540811783209,
+     "scifact": 0.4576746079506935,
+     "fiqa": 0.46164756100827997
+    },
+    "dev": {
+     "nfcorpus": 0.42237524674403776,
+     "scifact": 0.43737977743148804,
+     "fiqa": 0.47102797651290895
+    }
+   }
+  },
+  "k1_seed1": {
+   "0.05": {
+    "train": {
+     "nfcorpus": 0.3562648559290711,
+     "scifact": 0.3233468655228109,
+     "fiqa": 0.3906509090120142
+    },
+    "dev": {
+     "nfcorpus": 0.36150658089125487,
+     "scifact": 0.34884068489074704,
+     "fiqa": 0.41455593156814574
+    }
+   }
+  },
+  "k1_seed2": {
+   "0.05": {
+    "train": {
+     "nfcorpus": 0.35805827577754934,
+     "scifact": 0.319611298102132,
+     "fiqa": 0.39123855837908655
+    },
+    "dev": {
+     "nfcorpus": 0.3642114851589173,
+     "scifact": 0.34695708870887754,
+     "fiqa": 0.41313782954216005
+    }
+   }
+  },
+  "k1_seed3": {
+   "0.05": {
+    "train": {
+     "nfcorpus": 0.3539475465956628,
+     "scifact": 0.3222940034289677,
+     "fiqa": 0.39031062956289814
+    },
+    "dev": {
+     "nfcorpus": 0.3623869055103591,
+     "scifact": 0.34355791091918947,
+     "fiqa": 0.4116228973865509
+    }
+   }
+  },
+  "k1_mean": {
+   "0.05": {
+    "train": {
+     "nfcorpus": 0.3560902261007611,
+     "scifact": 0.32175072235130353,
+     "fiqa": 0.390733365651333
+    },
+    "dev": {
+     "nfcorpus": 0.3627016571868438,
+     "scifact": 0.3464518948396047,
+     "fiqa": 0.41310555283228556
+    }
+   }
+  }
+ },
+ "seconds": {
+  "prepare": 167.84335494041443,
+  "losses": 219.55917859077454,
+  "total": 387.40353417396545
+ },
+ "reduction": {
+  "k1_seed1": {
+   "0.05": {
+    "train": {
+     "nfcorpus": 0.1767498645904893,
+     "scifact": 0.29350053530248305,
+     "fiqa": 0.15378972617379946
+    },
+    "dev": {
+     "nfcorpus": 0.1441104002235001,
+     "scifact": 0.20243069549462633,
+     "fiqa": 0.11989106329274593
+    }
+   }
+  },
+  "k1_seed2": {
+   "0.05": {
+    "train": {
+     "nfcorpus": 0.17260566370023991,
+     "scifact": 0.30166259488757874,
+     "fiqa": 0.15251678677867114
+    },
+    "dev": {
+     "nfcorpus": 0.13770636900123095,
+     "scifact": 0.2067372416109807,
+     "fiqa": 0.1229017167925319
+    }
+   }
+  },
+  "k1_seed3": {
+   "0.05": {
+    "train": {
+     "nfcorpus": 0.18210465945943338,
+     "scifact": 0.2958009952265272,
+     "fiqa": 0.1545268240767384
+    },
+    "dev": {
+     "nfcorpus": 0.1420261762404651,
+     "scifact": 0.21450892646035744,
+     "fiqa": 0.12611794222106043
+    }
+   }
+  },
+  "k1_mean": {
+   "0.05": {
+    "train": {
+     "nfcorpus": 0.17715339591672086,
+     "scifact": 0.2969880418055297,
+     "fiqa": 0.15361111234306962
+    },
+    "dev": {
+     "nfcorpus": 0.14128098182173204,
+     "scifact": 0.20789228785532143,
+     "fiqa": 0.12297024076877942
+    }
+   }
+  }
+ },
+ "versions": {
+  "torch": "2.15.0+cu132",
+  "sentence-transformers": "6.3.0",
+  "transformers": "5.24.1",
+  "bm25s": "0.3.17",
+  "PyStemmer": "3.1.0",
+  "datasets": "5.2.0",
+  "pytrec-eval-terrier": "0.5.11",
+  "numpy": "2.5.5",
+  "scipy": "1.18.1",
+  "peft": "0.22.0"
+ },
+ "peak_vram_gb": 0.0,
+ "peak_ram_gb": 3.037128448486328,
+ "device_used_gb": null,
+ "reserved_now_gb": null
+}

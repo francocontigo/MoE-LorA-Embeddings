@@ -1,0 +1,83 @@
+{
+ "git_commit": "a5449a901a7507a39eb4cb10971b44231700ab49",
+ "git_dirty": false,
+ "cpu": "11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz",
+ "logical_cpus": 16,
+ "torch_threads": 8,
+ "device": "cpu",
+ "k1_pick": {
+  "lr": 0.001,
+  "tau": 0.02,
+  "n_neg": 256,
+  "epochs": 5
+ },
+ "bge_base_revision": "a5beb1e3e68b9ab74eb54cfd186867f64f240e1a",
+ "settings": {
+  "timing": "time.time() wall seconds, model loading excluded",
+  "encode": "first 1000 FiQA documents, batch DENSE_BATCH, max length MAX_LENGTH, fp32, normalized",
+  "train_epoch": "first epoch of experts.train(student(1), sets, **k1 pick)"
+ },
+ "corpus": {
+  "nfcorpus": 3633,
+  "scifact": 5183,
+  "fiqa": 57638
+ },
+ "queries_train": {
+  "nfcorpus": 2582,
+  "scifact": 707,
+  "fiqa": 5500
+ },
+ "seconds": {
+  "prepare": {
+   "nfcorpus": 25.948965072631836,
+   "scifact": 12.908777952194214,
+   "fiqa": 75.54797267913818
+  },
+  "encode_train_base": {
+   "nfcorpus": 7.1366658210754395,
+   "scifact": 4.266143560409546,
+   "fiqa": 23.809245586395264
+  },
+  "fit_free_60": {
+   "nfcorpus": 3.3423197269439697,
+   "scifact": 0.9499173164367676,
+   "fiqa": 8.30177116394043
+  },
+  "train_one_epoch": 168.56147599220276,
+  "total": 521.4580564498901
+ },
+ "peak_vram_gb": 0.0,
+ "peak_ram_gb": 2.851390838623047,
+ "device_used_gb": null,
+ "reserved_now_gb": null,
+ "train_epoch1_loss": 0.6648800796356754,
+ "train_steps_one_epoch": 276,
+ "encode_docs": {
+  "BAAI/bge-small-en-v1.5": {
+   "docs": 1000,
+   "seconds": 39.974037647247314,
+   "docs_per_second": 25.01623700924447,
+   "extrapolated_hours_all_corpora": 0.7378985271694926,
+   "all_corpora_docs": 66454
+  },
+  "BAAI/bge-base-en-v1.5": {
+   "docs": 1000,
+   "seconds": 122.67936658859253,
+   "docs_per_second": 8.151329989773407,
+   "extrapolated_hours_all_corpora": 2.264592952021758,
+   "all_corpora_docs": 66454
+  }
+ },
+ "versions": {
+  "torch": "2.15.0+cu132",
+  "sentence-transformers": "6.3.0",
+  "transformers": "5.24.1",
+  "bm25s": "0.3.17",
+  "PyStemmer": "3.1.0",
+  "datasets": "5.2.0",
+  "pytrec-eval-terrier": "0.5.11",
+  "numpy": "2.5.5",
+  "scipy": "1.18.1",
+  "peft": "0.22.0"
+ }
+}
