@@ -1070,6 +1070,14 @@ All recorded `git_dirty` are false. Recommendation: record the GPU name in every
 
 ## 10. Open questions and next steps
 
+**Decision point (2026-11-28), after phase 4.** Work paused at the owner's request to choose the
+paper's direction. Summary of the state, the claims, the three candidate framings (honest empirical
+study; memory-centred paper with synthetic questions to extend the log-size curve; changed setting),
+the compute budget (Kaggle GPU 8.37 h used, 21.63 h left of 30 h, reset 2026-12-05 00:00 UTC) and the
+open decisions: `docs/estado-e-decisao.md` (Portuguese). Phases 5-7 below are on hold until then; the
+test split is still untouched.
+
+
 ### 10.1 Immediate
 1. Fill 5.7 from `runs/lora_k1_ensemble.json` (main teacher) and `runs/lora_3b_gte.json`.
 2. Pick the phase 4 student from 3b on the `select` half only; state the choice before looking at
