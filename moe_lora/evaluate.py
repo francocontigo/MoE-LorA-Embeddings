@@ -1,7 +1,9 @@
+import numpy as np
 import psutil
 import pytrec_eval
 import torch
 
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"  # CPU only for smoke tests; teachers stay on CUDA
 VRAM_LIMIT_GB = 2
 RAM_LIMIT_GB = 8
 # ponytail: fixed headroom for the CUDA context and library kernels, which live outside the
@@ -14,19 +16,21 @@ GB = 1024**3
 def cap_vram(device=0):
     """Call first in every entry point. Caps the caching allocator so that allocator plus
     CUDA context stay within VRAM_LIMIT_GB; going over raises OutOfMemoryError.
-    Covers this process only, not child processes."""
+    Covers this process only, not child processes. Without CUDA there is nothing to cap."""
+    if DEVICE == "cpu":
+        return
     total = torch.cuda.get_device_properties(device).total_memory
     fraction = (VRAM_LIMIT_GB - CUDA_CONTEXT_GB) * GB / total
     torch.cuda.set_per_process_memory_fraction(min(1.0, fraction), device)
 
 
-def peak_memory():
+def peak_memory(check=True):
     """Peak VRAM (allocator-reserved plus context headroom) and peak RAM of this process,
-    in GB; raises if RAM went past RAM_LIMIT_GB."""
+    in GB; raises if RAM went past RAM_LIMIT_GB (check=False only reports)."""
     mem = psutil.Process().memory_info()
     ram = getattr(mem, "peak_wset", mem.rss) / GB  # peak_wset exists only on Windows
     vram = torch.cuda.max_memory_reserved() / GB + CUDA_CONTEXT_GB if torch.cuda.is_available() else 0.0
-    if ram > RAM_LIMIT_GB:
+    if check and ram > RAM_LIMIT_GB:
         raise MemoryError(f"peak RAM {ram:.2f} GB > {RAM_LIMIT_GB} GB")
     return {"peak_vram_gb": vram, "peak_ram_gb": ram}
 
@@ -46,3 +50,12 @@ def pick_weight(weights, make_run, qrels):
     scores = [ndcg10(qrels, make_run(w))[0] for w in weights]
     best = max(range(len(weights)), key=scores.__getitem__)
     return weights[best], scores[best]
+
+
+def paired_randomization(a, b, n=10_000, seed=0):
+    """Two-sided p-value of the paired sign-flip test on the mean of a - b (per-query values in
+    the same order): random sign flips of the differences, (hits + 1) / (n + 1)."""
+    d = np.asarray(a, dtype=np.float64) - np.asarray(b, dtype=np.float64)
+    signs = np.random.default_rng(seed).choice([-1.0, 1.0], size=(n, len(d)))
+    hits = np.sum(np.abs(signs @ d) >= abs(d.sum()) - 1e-9)  # tolerance: the flip order sums differently
+    return float((hits + 1) / (n + 1))

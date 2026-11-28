@@ -10,6 +10,8 @@ import scipy.sparse as sp
 import Stemmer
 import torch
 
+from moe_lora.evaluate import DEVICE
+
 TOP_K = 1000
 QUERY_CHUNK = 512  # queries scored against the corpus at a time: bounds RAM on large query sets
 CACHE = "cache"
@@ -44,7 +46,7 @@ def dense(docs, queries, cache_name, k=TOP_K):
     embeddings are cached in cache/, keyed by model revision, max length and document texts."""
     from sentence_transformers import SentenceTransformer
 
-    model = SentenceTransformer(DENSE_MODEL, revision=DENSE_REVISION, device="cuda")
+    model = SentenceTransformer(DENSE_MODEL, revision=DENSE_REVISION, device=DEVICE)
     model.max_seq_length = MAX_LENGTH
     path = _cache_path(DENSE_MODEL, DENSE_REVISION, cache_name, docs, "npy")
     if os.path.exists(path):
@@ -56,6 +58,11 @@ def dense(docs, queries, cache_name, k=TOP_K):
     q = model.encode(queries, prompt=DENSE_QUERY_PROMPT, batch_size=DENSE_BATCH, normalize_embeddings=True, convert_to_numpy=True)
     del model
     torch.cuda.empty_cache()
+    return search(q, d, k)
+
+
+def search(q, d, k=TOP_K):
+    """Top-k documents by dot product of query embeddings q with document embeddings d (numpy)."""
     return [r for s in range(0, len(q), QUERY_CHUNK) for r in _top_k(q[s:s + QUERY_CHUNK] @ d.T, k)]
 
 
@@ -65,7 +72,7 @@ def learned_sparse(docs, queries, cache_name, k=TOP_K):
     Document vectors are cached in cache/, keyed like the dense ones."""
     from sentence_transformers import SparseEncoder
 
-    model = SparseEncoder(SPARSE_MODEL, revision=SPARSE_REVISION, device="cuda")
+    model = SparseEncoder(SPARSE_MODEL, revision=SPARSE_REVISION, device=DEVICE)
     model.max_seq_length = MAX_LENGTH
     path = _cache_path(SPARSE_MODEL, SPARSE_REVISION, cache_name, docs, "npz")
     if os.path.exists(path):
