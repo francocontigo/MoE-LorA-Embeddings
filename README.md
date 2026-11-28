@@ -49,3 +49,31 @@ e com o teto de oráculo da própria lista de candidatos. Também mede a média 
 a mistura professor+fusão (peso escolhido no próprio dev, portanto otimista). As notas do
 professor ficam em cache em `cache/`, por par (pergunta, documento). Grava `runs/teacher_dev.json`.
 Só usa o dev; nenhuma pergunta ou rótulo de teste entra.
+
+Resultado (`runs/teacher_dev.json`, nDCG@10 no dev, top-50, 512 tokens):
+
+| Sistema | NFCorpus | SciFact | FiQA | Portão |
+|---|---|---|---|---|
+| Melhor híbrido base | 34,31 | 74,33 | 42,78 | referência |
+| Teto de oráculo do top-50 | 58,60 | 99,00 | 69,85 | referência |
+| ms-marco-MiniLM-L12-v2 (33M) | 31,47 | 68,87 | 39,47 | reprovado |
+| gte-reranker-modernbert-base (150M) | 34,25 | 75,93 | 49,10 | aprovado |
+| granite-embedding-reranker-english-r2 (150M) | 34,62 | 77,56 | 45,40 | aprovado |
+| bge-reranker-v2-m3 (568M, fp16) | 33,12 | 75,55 | não medido | fora |
+| Conjunto gte + granite | 35,69 | 77,32 | 49,19 | aprovado |
+| Conjunto + fusão (peso ajustado no próprio dev) | 36,32 | 79,03 | 49,21 | otimista |
+
+Portão: 1 ponto ou mais acima do melhor híbrido base em pelo menos 2 dos 3 datasets.
+
+- Professor escolhido: o conjunto gte + granite (média das notas z-normalizadas por pergunta), o
+  único que passa do híbrido base nos três datasets.
+- O MiniLM fica abaixo do próprio aluno e não serve como professor.
+- O bge-reranker-v2-m3 só cabe em fp16 e roda a 1,2 par/s na GTX 1650 (cerca de 100 horas para
+  rotular o treino). Ficou só como referência em dois datasets, onde não supera os de 150M.
+- Rotular o treino (439 mil pares) leva cerca de 7 horas por professor de 150M nesta placa.
+- fp16 nesta placa: sem NaN e Spearman acima de 0,9999 contra fp32 nos três modelos menores
+  (512 pares do FiQA).
+- O pico de VRAM gravado neste arquivo não vale como medida: a rodada final leu as notas do
+  cache. O limite de 2 GB foi imposto pelo alocador durante a pontuação.
+- O card do granite não lista todos os dados de treino da IBM; os três datasets não aparecem
+  entre as fontes nomeadas, mas isso não está confirmado.
