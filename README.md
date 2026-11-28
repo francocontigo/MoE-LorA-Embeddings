@@ -142,6 +142,48 @@ entra: nenhuma pergunta de teste é buscada nem avaliada.
 - Os três adaptadores do estágio B ficam em `cache/adapters/k1_<professores>_seed<i>/` (formato
   PEFT), como controle da fase seguinte. Grava `runs/lora_k1_<professores>.json`.
 
+## Mudança do corpus
+
+```
+uv run python run.py drift                  # depois de run.py lora-k1
+uv run python run.py drift --teachers gte   # depois de run.py lora-k1 --teachers gte
+```
+
+Um adaptador treinado vendo só parte do corpus ainda ajuda nos documentos indexados depois, sem
+treinar de novo e sem recalcular embeddings? Desenho fixado antes de rodar, só no dev e sem portão:
+o experimento só mede.
+
+- Retrato: por dataset, 70% dos documentos sorteados (`SNAPSHOT` em `run.py`, sorteio com a
+  semente da repetição). Os outros 30% são os documentos "novos".
+- Treino só no retrato: a lista de 50 candidatos de cada pergunta de treino perde os documentos
+  novos; as notas dos professores (do cache) são z-normalizadas de novo sobre o que sobra, com a
+  mesma regra de dois passos da fase 3. As listas ficam de tamanhos diferentes: completadas até
+  o tamanho da maior com uma máscara, e as posições vazias ficam fora das duas distribuições e do
+  gradiente. Uma pergunta com menos de 2 candidatos sai do treino (o run conta quantas). Os
+  negativos aleatórios vêm só do retrato. Nenhum documento novo entra no treino (candidatos, alvos,
+  negativos).
+- Aproximação: um retrato de verdade calcularia o top-50 da fusão sobre o corpus do retrato. Aqui
+  a lista é a do corpus inteiro, filtrada: sai mais curta, e as estatísticas do BM25 e o peso da
+  fusão ainda viram o corpus inteiro.
+- Configuração: sem grade nova. (lr, tau, n_neg, épocas) vêm de `pick` em
+  `runs/lora_k1_<professores>.json`; sem esse arquivo, o comando para com uma mensagem.
+- Repetições: para cada semente 1, 2 e 3, um retrato sorteado com ela e um adaptador treinado com
+  ela.
+- Avaliação no dev, só denso, buscando no corpus INTEIRO, contra dois qrels restritos: `new` (só os
+  julgamentos de documentos novos) e `old` (só os do retrato), cada um com as perguntas que ficam
+  com pelo menos um documento relevante. Três sistemas por repetição: o modelo base, o adaptador do
+  retrato e o adaptador da fase 3 com a mesma semente (`cache/adapters/k1_<professores>_seed<i>/`,
+  referência de teto; sem ele, o comando para).
+- Grava `runs/drift_<professores>.json`: por dataset e grupo, número de perguntas, nDCG@10 dos três
+  sistemas por repetição, média e desvio; por repetição, o p-valor do teste pareado de sinais
+  aleatórios entre o adaptador do retrato e o base nas perguntas `new`; perguntas descartadas e
+  tamanho médio das listas filtradas.
+- Limites de leitura: `new` e `old` não se comparam em valor absoluto, porque as perguntas e a
+  quantidade de julgamentos mudam de um grupo para o outro, e um documento relevante do outro grupo
+  no top-10 conta como nota 0; a comparação que vale é entre sistemas dentro do mesmo grupo. No
+  SciFact o grupo `new` tem só de 34 a 40 perguntas por repetição, então o p-valor ali tem pouco
+  poder. Cada repetição sorteia outro retrato: o desvio mistura a variação do treino com a do sorteio.
+
 Os testes rodam sem GPU com `CUDA_VISIBLE_DEVICES=-1`; nesse caso `test_cuda_available` e
 `test_vram_cap` falham por não haver GPU, o que é esperado. Os professores continuam presos à CUDA:
 sem GPU, uma nota que falte no cache dá erro em vez de ser calculada na CPU.

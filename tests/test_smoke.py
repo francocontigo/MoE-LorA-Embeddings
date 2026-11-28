@@ -123,6 +123,31 @@ def test_distill_loss():
         kl([0.25, 0.75], [0.5, 0.5]), abs=1e-6)
 
 
+def test_distill_loss_padding():
+    from moe_lora.experts import distill_loss
+
+    z = torch.tensor([[0.0, math.log(3)]])
+    sim = torch.tensor([[0.3, -0.2, 0.1]])  # two candidates and one extra negative
+    ref = distill_loss(sim, z, 1.0, 0.5)
+    # the same row padded to 4 candidates, with arbitrary values in the padded slots
+    padded = torch.tensor([[0.3, -0.2, 9.0, -9.0, 0.1]], requires_grad=True)
+    mask = torch.tensor([[True, True, False, False]])
+    loss = distill_loss(padded, torch.tensor([[0.0, math.log(3), 5.0, -5.0]]), 1.0, 0.5, mask)
+    assert loss.item() == pytest.approx(ref.item(), abs=1e-6)
+    loss.backward()
+    assert torch.isfinite(padded.grad).all() and (padded.grad[0, 2:4] == 0).all()
+    # an all-True mask changes nothing
+    assert distill_loss(sim, z, 1.0, 0.5, torch.ones(1, 2, dtype=torch.bool)).item() == ref.item()
+
+
+def test_restrict():
+    from run import restrict
+
+    qrels = {"q1": {"a": 1, "b": 0}, "q2": {"b": 2, "c": 1}, "q3": {"a": 0, "c": 1}}
+    assert restrict(qrels, {"a", "b"}) == {"q1": {"a": 1, "b": 0}, "q2": {"b": 2}}  # q3 keeps only a grade-0 document
+    assert restrict(qrels, {"c"}) == {"q2": {"c": 1}, "q3": {"c": 1}}
+
+
 def test_judge_qrels():
     from moe_lora.experts import judge_qrels
 

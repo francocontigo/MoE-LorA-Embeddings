@@ -353,6 +353,130 @@ def lora_k1(teachers):
     print(f"peak VRAM {out['peak_vram_gb']:.2f} GB, peak RAM {out['peak_ram_gb']:.2f} GB, {out['seconds']['total'] / 60:.0f} min")
 
 
+SNAPSHOT = 0.7  # share of each corpus the drift adapter trains on; the rest is indexed "later"
+
+
+def restrict(qrels, docs):
+    """qrels with only the judgments of documents in docs, keeping the queries left with at least
+    one relevant document (grade > 0)."""
+    out = {q: {doc: g for doc, g in r.items() if doc in docs} for q, r in qrels.items()}
+    return {q: r for q, r in out.items() if any(g > 0 for g in r.values())}
+
+
+def drift(teachers):
+    """Corpus change: does an adapter trained on a 70% snapshot of each corpus help on documents
+    indexed later, with no retraining and no re-embedding? Per seed in K1_SEEDS: a random snapshot,
+    one adapter trained on it with the phase 3 pick, and three systems (base, snapshot adapter,
+    phase 3 full-corpus adapter of the same seed) retrieving over the FULL corpus, dense-only, dev
+    only, scored against the dev qrels restricted to the old and to the new documents. No gate."""
+    cap_vram()
+    import gc
+    from statistics import mean, stdev
+
+    import numpy as np
+    import torch
+    from sentence_transformers import SentenceTransformer
+
+    from moe_lora.data import DATASETS, check_leakage, load
+    from moe_lora.evaluate import DEVICE, paired_randomization
+    from moe_lora.experts import prepare, student, train
+    from moe_lora.index import DENSE_BATCH, DENSE_MODEL, DENSE_QUERY_PROMPT, DENSE_REVISION, MAX_LENGTH, search, to_run
+    from moe_lora.teacher import ENSEMBLE
+
+    path = f"runs/lora_k1_{teachers}.json"
+    if not os.path.exists(path):
+        raise SystemExit(f"{path} missing: run `run.py lora-k1 --teachers {teachers}` first (drift reuses its pick)")
+    with open(path) as f:
+        pick = json.load(f)["pick"]
+    pick = {k: pick[k] for k in ["lr", "tau", "n_neg", "epochs"]}
+    adapters = {seed: f"cache/adapters/k1_{teachers}_seed{seed}" for seed in K1_SEEDS}
+    missing = [p for p in adapters.values() if not os.path.isdir(p)]
+    if missing:  # checked before the training hours
+        raise SystemExit(f"phase 3 adapters missing: {missing}; run `run.py lora-k1 --teachers {teachers}` first")
+
+    members = K1_TEACHERS[teachers] or ENSEMBLE
+    start = time.time()
+    # git state at the start: the run takes hours and the repo moves on meanwhile
+    out = {"git_commit": _git("rev-parse", "HEAD"), "git_dirty": bool(_git("status", "--porcelain", "-uall", "--", ".", ":!runs")),
+           "teachers": members, "pick": pick, "snapshot": SNAPSHOT, "seeds": K1_SEEDS,
+           "settings": {"snapshot": "per dataset and seed, np.random.default_rng(seed).permutation over document indices, "
+                        "first round(snapshot * corpus) are the snapshot", "retrieval": "dense-only top-1000 over the full "
+                        "corpus, dev only", "groups": "dev qrels restricted to old (snapshot) or new documents, queries "
+                        "with a relevant document left", "std": "sample std over seeds (n-1)", "p_value": "paired sign-flip "
+                        "test, 10000 permutations, seed 0, per-query new-group nDCG@10, snapshot adapter vs base, per seed"},
+           "train": {}, "loss": {}, "ndcg10_dev": {}, "p_value_new": {}}
+    data = {}
+    for name in DATASETS:
+        data[name] = load(name)
+        check_leakage(data[name]["queries"], data[name]["qrels"])
+
+    def dense_run(model, s):  # the dense part of experts.dev_eval
+        q = model.encode(s["dev_texts"], prompt=DENSE_QUERY_PROMPT, batch_size=DENSE_BATCH, normalize_embeddings=True,
+                         convert_to_numpy=True)
+        return to_run(s["dev_qids"], s["doc_ids"], search(q, s["docs"]))
+
+    per_query = {}  # (name, group, system) -> per-query nDCG@10 of each seed
+    for seed in K1_SEEDS:
+        sets, groups = {}, {}
+        for name, d in data.items():
+            ids, qids = d["doc_ids"], list(d["qrels"]["train"])
+            keep = {ids[i] for i in np.random.default_rng(seed).permutation(len(ids))[:round(SNAPSHOT * len(ids))]}
+            # ponytail: prepare reruns per seed (fusion candidates rebuilt, teacher scores read from cache)
+            sets[name] = s = prepare(d, name, qids, members, f"{name}-train", keep=keep)
+            groups[name] = {"old": restrict(d["qrels"]["dev"], keep), "new": restrict(d["qrels"]["dev"], set(ids) - keep)}
+            out["train"].setdefault(name, []).append({"seed": seed, "questions": len(s["texts"]), "dropped": len(qids) - len(s["texts"]),
+                                                      "mean_list_length": s["mask"].sum(1).float().mean().item()})
+            print(seed, name, out["train"][name][-1], flush=True)
+        peak_memory()
+
+        model = student(seed)  # untrained adapter (B = 0): the base model, same code path
+        runs = {"base": {n: dense_run(model, s) for n, s in sets.items()}}
+        out["loss"][seed] = [loss for _, loss in train(model, sets, **pick)]
+        runs["snapshot"] = {n: dense_run(model, s) for n, s in sets.items()}
+        del model
+        gc.collect()  # one model on the GPU at a time
+        torch.cuda.empty_cache()
+        model = SentenceTransformer(DENSE_MODEL, revision=DENSE_REVISION, device=DEVICE)
+        model.max_seq_length = MAX_LENGTH
+        model.load_adapter(adapters[seed])
+        runs["full"] = {n: dense_run(model, s) for n, s in sets.items()}
+        del model
+
+        for name in sets:
+            for group, qrels in groups[name].items():
+                row = out["ndcg10_dev"].setdefault(name, {}).setdefault(group, {"queries": []})
+                row["queries"].append(len(qrels))
+                for system, r in runs.items():
+                    m, per_query[name, group, system] = ndcg10(qrels, r[name])
+                    row.setdefault(system, {"seeds": []})["seeds"].append(100 * m)
+            new = groups[name]["new"]
+            out["p_value_new"].setdefault(name, []).append(paired_randomization(
+                [per_query[name, "new", "snapshot"][q] for q in new], [per_query[name, "new", "base"][q] for q in new]))
+        print("seed", seed, {n: {g: {k: round(v["seeds"][-1], 2) for k, v in r.items() if k != "queries"} for g, r in by.items()}
+                             for n, by in out["ndcg10_dev"].items()}, flush=True)
+
+    for by in out["ndcg10_dev"].values():
+        for row in by.values():
+            for system in runs:
+                row[system].update(mean=mean(row[system]["seeds"]), std=stdev(row[system]["seeds"]))
+    out["seconds"] = time.time() - start
+    out.update(peak_memory(check=False))
+    out["versions"] = {lib: version(lib) for lib in LIBS}
+    with open(f"runs/drift_{teachers}.json", "w") as f:
+        json.dump(out, f, indent=1)
+    peak_memory()  # the RAM limit still fails the run, after the results are on disk
+
+    print(f"\n{'dev nDCG@10 (full-corpus dense)':<34}{'queries':>16}" + "".join(f"{'seed ' + str(s):>9}" for s in K1_SEEDS) + f"{'mean':>9}{'std':>7}")
+    for name, by in out["ndcg10_dev"].items():
+        for group, row in by.items():
+            for system in runs:
+                print(f"{name + ' ' + group + ' ' + system:<34}{'/'.join(map(str, row['queries'])):>16}"
+                      + "".join(f"{v:>9.2f}" for v in row[system]["seeds"]) + f"{row[system]['mean']:>9.2f}{row[system]['std']:>7.2f}")
+        print(f"{name + ' new: p snapshot vs base':<50}" + "".join(f"{p:>9.4f}" for p in out["p_value_new"][name]))
+    print("teachers:", teachers, members, "| pick:", pick, "| snapshot:", SNAPSHOT)
+    print(f"peak VRAM {out['peak_vram_gb']:.2f} GB, peak RAM {out['peak_ram_gb']:.2f} GB, {out['seconds'] / 60:.0f} min")
+
+
 def label_free(points, members):
     """Could a judge have made the stage A selection without labels? points: one dict per
     (config, epoch) with dense, macro_dense, judge and macro_judge from dev_eval. Per judge: rank
@@ -382,8 +506,8 @@ def _git(*args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["baselines", "teacher-dev", "label-train", "lora-k1"])
-    parser.add_argument("--teachers", choices=list(K1_TEACHERS), default="ensemble", help="lora-k1 only")
+    parser.add_argument("command", choices=["baselines", "teacher-dev", "label-train", "lora-k1", "drift"])
+    parser.add_argument("--teachers", choices=list(K1_TEACHERS), default="ensemble", help="lora-k1 and drift only")
     args = parser.parse_args()
     {"baselines": baselines, "teacher-dev": teacher_dev, "label-train": label_train,
-     "lora-k1": lambda: lora_k1(args.teachers)}[args.command]()
+     "lora-k1": lambda: lora_k1(args.teachers), "drift": lambda: drift(args.teachers)}[args.command]()
