@@ -254,11 +254,31 @@ def fit_free(q0, s, lr=3e-3, steps=60, tau=0.05, n_neg=256, seed=0, chunk=512):
     return np.concatenate(out), {"start": start / len(q0), "end": end / len(q0)}
 
 
-def memory(e, q, keys, res, k, lam, temp=0.05):
+def memory(e, q, keys, res, k, lam, temp=0.05, mask=None):
     """Non-parametric memory (kNN-LM / kNN-MT style) of past questions: each query's neighbours
     are its top-k keys by cosine of the base embeddings (q against keys), weighted by
     softmax(sim / temp), and the query embedding e of the system moves by lam times the weighted
-    mean of their residuals res, then is re-normalized. Torch tensors, rows are questions."""
-    top, i = (q @ keys.T).topk(k, dim=1)
+    mean of their residuals res, then is re-normalized. Torch tensors, rows are questions.
+    mask (bool, broadcastable to queries x keys): False keys are never neighbours (weight 0 when
+    a query has fewer than k allowed keys; it needs at least one)."""
+    sim = q @ keys.T
+    if mask is not None:
+        sim = sim.masked_fill(~mask, float("-inf"))
+    top, i = sim.topk(k, dim=1)
     w = torch.softmax(top / temp, -1)
     return F.normalize(e + lam * torch.einsum("nk,nkd->nd", w, res[i]), dim=-1)
+
+
+def route(q, centroids, threshold=None):
+    """Hard routing of the rows of q (unit length) to the nearest centroid by cosine. Returns the
+    cluster index per row and the fallback mask: cosine to that centroid below threshold (all
+    False without one)."""
+    cos, c = (q @ F.normalize(centroids, dim=-1).T).max(1)
+    return c, cos < threshold if threshold is not None else torch.zeros_like(cos, dtype=torch.bool)
+
+
+def routed_memory(e, q, keys, res, k, lam, labels, centroids, threshold=None):
+    """memory() with each query restricted to the log rows of the cluster route() sends it to
+    (labels: cluster of each key); a query sent to the fallback keeps e unchanged."""
+    c, off = route(q, centroids, threshold)
+    return torch.where(off[:, None], e, memory(e, q, keys, res, k, lam, mask=c[:, None] == labels[None]))

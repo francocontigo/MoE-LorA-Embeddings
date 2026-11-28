@@ -284,3 +284,40 @@ def test_scale_lora():
         assert torch.allclose(model(x), want, atol=1e-6)
     scale_lora(model, 1.0)
     assert torch.equal(model(x), trained)  # back to the init scale exactly
+
+
+def test_routed_memory():
+    from moe_lora.experts import memory, routed_memory
+
+    torch.manual_seed(0)
+    norm = lambda x: torch.nn.functional.normalize(x, dim=-1)
+    centroids = torch.eye(4)[:2]  # cluster 0 along axis 0, cluster 1 along axis 1
+    keys = norm(torch.tensor([[1.0, 0.1, 0, 0], [1.0, -0.1, 0.1, 0], [0.1, 1.0, 0, 0], [0, 1.0, 0.1, 0.1]]))
+    labels = torch.tensor([0, 0, 1, 1])
+    res = torch.randn(4, 4)
+    q = norm(torch.tensor([[1.0, 0.9, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.1, 0.1, 1.0, 1.0]]))  # q0 to cluster 0, nearer key 2 overall
+    e = norm(torch.randn(3, 4))
+    out = routed_memory(e, q, keys, res, k=4, lam=0.5, labels=labels, centroids=centroids)
+    # only the routed cluster's rows: the same as a memory over that cluster's keys alone
+    assert torch.allclose(out[0], memory(e[:1], q[:1], keys[:2], res[:2], k=2, lam=0.5)[0], atol=1e-6)
+    assert torch.allclose(out[1], memory(e[1:2], q[1:2], keys[2:], res[2:], k=2, lam=0.5)[0], atol=1e-6)
+    assert not torch.allclose(out[0], memory(e[:1], q[:1], keys, res, k=4, lam=0.5)[0], atol=1e-4)  # the pooled memory differs
+    assert torch.allclose(routed_memory(e, q, keys, res, 2, 0.0, labels, centroids), e, atol=1e-6)  # lambda 0: identity
+    # q2 is far from both centroids (cosine 0.07): below the threshold it keeps e exactly
+    out = routed_memory(e, q, keys, res, 2, 0.5, labels, centroids, threshold=0.5)
+    assert torch.equal(out[2], e[2]) and not torch.allclose(out[:2], e[:2], atol=1e-4)
+
+
+def test_stratified_subset():
+    import numpy as np
+
+    from run import stratified_subset
+
+    groups = np.array([0] * 100 + [1] * 40 + [2] * 7)
+    for frac in [0.1, 0.25, 0.5, 1.0]:
+        rows = stratified_subset(groups, frac, seed=1)
+        assert [int((groups[rows] == g).sum()) for g in range(3)] == [round(frac * 100), round(frac * 40), max(1, round(frac * 7))]
+        assert len(set(rows.tolist())) == len(rows) and np.all(np.diff(rows) > 0)  # no repeats, sorted
+        assert np.array_equal(rows, stratified_subset(groups, frac, seed=1))  # deterministic
+    assert not np.array_equal(stratified_subset(groups, 0.5, 1), stratified_subset(groups, 0.5, 2))
+    assert np.array_equal(stratified_subset(groups, 1.0, 3), np.arange(147))
