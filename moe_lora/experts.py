@@ -15,8 +15,12 @@ from peft import LoraConfig
 from moe_lora.evaluate import DEVICE, ndcg10
 from moe_lora.index import (DENSE_BATCH, DENSE_MODEL, DENSE_QUERY_PROMPT, DENSE_REVISION, MAX_LENGTH, _cache_path, bm25,
                             dev_alpha, search, to_run)
-from moe_lora.teacher import candidates, ensemble, teacher_run, znorm
+from moe_lora.teacher import ENSEMBLE, candidates, ensemble, teacher_run, znorm
 
+# Label-free judges on dev: teacher pseudo-qrels over the dev candidates (observational only,
+# never used for selection or the gate).
+JUDGES = {"gte": ["Alibaba-NLP/gte-reranker-modernbert-base"], "granite": ["ibm-granite/granite-embedding-reranker-english-r2"],
+          "ensemble": ENSEMBLE}
 LORA = {"r": 8, "lora_alpha": 16, "target_modules": ["query", "value"], "lora_dropout": 0.0, "use_dora": False, "use_rslora": False}
 # Stage A grid (seed 0); every config trains EPOCHS epochs with dev evaluated after each one.
 GRID = [{"lr": lr, "tau": tau, "n_neg": n} for lr in (1e-4, 3e-4, 1e-3) for tau in (0.02, 0.05) for n in (0, 256)]
@@ -29,22 +33,34 @@ T = 1.0  # teacher temperature
 def prepare(d, name, qids, teachers, tag):
     """One dataset ready for training on qids (labels: teacher z-scores over the fusion candidates,
     averaged over the teachers) and for the dev evaluation. tag names the dataset in the teacher
-    throughput log. Cached teacher scores are read; a missing one is scored on CUDA."""
-    alpha, cands = candidates(d, name, qids)
+    throughput log. Cached teacher scores are read; a missing one is scored on CUDA. Also the
+    judge pseudo-qrels of the dev questions (judge_qrels), from the teacher-dev scores."""
+    dev = list(d["qrels"]["dev"])
+    alpha, cands = candidates(d, name, list(dict.fromkeys([*qids, *dev])))  # one encoding pass for both
+    dev_cands, cands = {q: cands[q] for q in dev}, {q: cands[q] for q in qids}
     with open("runs/teacher_dev.json") as f:  # other candidates would not be in the cache and get scored here
         assert alpha == json.load(f)["alpha"][name], "fusion weight differs from the teacher-dev run"
     # z-normalized again after averaging: the mean of two z-scores has a smaller spread, and the
     # target must be as sharp for the ensemble as for one teacher
     z = znorm(ensemble([teacher_run(m, d, cands, tag)[0] for m in teachers]))
+    dev_runs = {m: teacher_run(m, d, dev_cands, name)[0] for m in ENSEMBLE}  # the teacher-dev tag is the bare name
+    judge = {j: judge_qrels(znorm(ensemble([dev_runs[m] for m in ms]))) for j, ms in JUDGES.items()}
     pos = {doc: i for i, doc in enumerate(d["doc_ids"])}
     docs = np.load(_cache_path(DENSE_MODEL, DENSE_REVISION, name, d["docs"], "npy"))  # written by candidates()
-    dev = list(d["qrels"]["dev"])
     dev_texts = [d["queries"][q] for q in dev]
     return {"alpha": alpha, "texts": [d["queries"][q] for q in qids],
             "idx": torch.tensor([[pos[doc] for doc in z[q]] for q in qids], device=DEVICE),
             "z": torch.tensor([list(z[q].values()) for q in qids], dtype=torch.float32, device=DEVICE),
             "docs": docs, "docs_t": torch.from_numpy(docs).to(DEVICE), "doc_ids": d["doc_ids"],
-            "dev_qids": dev, "dev_texts": dev_texts, "dev_qrels": d["qrels"]["dev"], "dev_bm25": bm25(d["docs"], dev_texts)}
+            "dev_qids": dev, "dev_texts": dev_texts, "dev_qrels": d["qrels"]["dev"], "dev_bm25": bm25(d["docs"], dev_texts),
+            "judge_qrels": judge}
+
+
+def judge_qrels(z):
+    """Pseudo-qrels from per-query teacher z-scores over the candidates: grade max(0, round(z)).
+    Documents outside the candidates are unjudged, which pytrec_eval counts as grade 0."""
+    # ponytail: fixed z-to-grade mapping (round, so 0.5 -> 0 and 1.5 -> 2), no calibration to real grades
+    return {q: {doc: max(0, int(round(v))) for doc, v in r.items()} for q, r in z.items()}
 
 
 def student(seed):
@@ -118,16 +134,26 @@ def train(model, sets, lr, tau, n_neg, epochs):
 def dev_eval(model, sets, hybrid=True):
     """Dev nDCG@10 (x100) per dataset: dense-only over the cached document embeddings (top-1000)
     and hybrid = convex fusion with BM25, alpha re-picked on dev as in the baselines. Also the
-    per-query dense values and the macro-average of the dense ones."""
-    out = {"dense": {}, "hybrid": {}, "alpha": {}, "per_query": {}}
+    per-query dense values and the macro-average of the dense ones. judge: the same dense run
+    scored against each judge's pseudo-qrels (no labels), with its macro-average in macro_judge;
+    judged10: percentage of the top-10 documents that are among the judged candidates."""
+    out = {"dense": {}, "hybrid": {}, "alpha": {}, "per_query": {}, "judge": {j: {} for j in JUDGES}, "judged10": {}}
     for name, s in sets.items():
         q = model.encode(s["dev_texts"], prompt=DENSE_QUERY_PROMPT, batch_size=DENSE_BATCH, normalize_embeddings=True,
                          convert_to_numpy=True)
         res = search(q, s["docs"])
-        mean, out["per_query"][name] = ndcg10(s["dev_qrels"], to_run(s["dev_qids"], s["doc_ids"], res))
+        run = to_run(s["dev_qids"], s["doc_ids"], res)
+        mean, out["per_query"][name] = ndcg10(s["dev_qrels"], run)
         out["dense"][name] = 100 * mean
+        for j in JUDGES:
+            out["judge"][j][name] = 100 * ndcg10(s["judge_qrels"][j], run)[0]
+        # a document the student brings into its top-10 from outside the 50 candidates is unjudged
+        # (grade 0): this share says how much of the judge nDCG is really judged
+        pool = next(iter(s["judge_qrels"].values()))  # the candidates are the same for every judge
+        out["judged10"][name] = 100 * sum(len(pool[q].keys() & sorted(r, key=r.get, reverse=True)[:10]) for q, r in run.items()) / (10 * len(run))
         if hybrid:  # the slow part: skipped where only the dense number is used
             out["alpha"][name], score = dev_alpha(res, s["dev_bm25"], s["dev_qids"], s["doc_ids"], s["dev_qrels"])
             out["hybrid"][name] = 100 * score
     out["macro_dense"] = sum(out["dense"].values()) / len(sets)
+    out["macro_judge"] = {j: sum(v.values()) / len(sets) for j, v in out["judge"].items()}
     return out

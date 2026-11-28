@@ -123,6 +123,31 @@ def test_distill_loss():
         kl([0.25, 0.75], [0.5, 0.5]), abs=1e-6)
 
 
+def test_judge_qrels():
+    from moe_lora.experts import judge_qrels
+
+    g = judge_qrels({"q": {"a": 2.4, "b": 0.6, "c": 0.2, "d": -1.7}})
+    assert g == {"q": {"a": 2, "b": 1, "c": 0, "d": 0}}
+    assert all(type(v) is int for v in g["q"].values())  # pytrec_eval wants int grades
+
+
+def test_label_free():
+    from run import label_free
+
+    # the judge agrees on the order but for the last two points: it picks the second best
+    real, judge = [50.0, 52.0, 55.0, 54.0], [10.0, 11.0, 12.0, 13.0]
+    points = [{"lr": i, "tau": 0.05, "n_neg": 0, "epoch": 1, "macro_dense": r, "dense": {"x": r},
+               "macro_judge": {j: s for j in ["gte", "granite", "ensemble"]}, "judge": {j: {"x": s} for j in ["gte", "granite", "ensemble"]}}
+              for i, (r, s) in enumerate(zip(real, judge))]
+    out = label_free(points, ["Alibaba-NLP/gte-reranker-modernbert-base"])
+    assert out["granite"]["kendall_tau"] == pytest.approx(4 / 6)  # 5 concordant, 1 discordant pair
+    assert out["granite"]["kendall_tau_per_dataset"]["x"] == pytest.approx(4 / 6)
+    assert out["granite"]["pick"]["lr"] == 3 and out["granite"]["regret"] == pytest.approx(1.0)
+    assert out["gte"]["trained_on"] and not out["gte"]["independent"]
+    assert out["granite"]["independent"] and not out["granite"]["trained_on"]
+    assert not out["ensemble"]["trained_on"] and not out["ensemble"]["independent"]
+
+
 def test_paired_randomization():
     from moe_lora.evaluate import paired_randomization
 

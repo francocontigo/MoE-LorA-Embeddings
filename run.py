@@ -303,6 +303,13 @@ def lora_k1(teachers):
     cfg = {k: best[k] for k in ["lr", "tau", "n_neg"]}
     out["pick"] = {**cfg, "epochs": best_ep["epoch"], "macro_dense_stage_a": best_ep["macro_dense"]}
     out["seconds"]["stage_a"] = time.time() - t0
+    points = [{**{k: g[k] for k in ["lr", "tau", "n_neg"]}, **h} for g in out["grid"] for h in g["epochs"]]
+    out["label_free"] = label_free(points, members)
+    out["settings"]["judge"] = {"points": len(points), "note": "label-free judge nDCG@10 on dev (teacher pseudo-qrels) "
+                                "is observational: never used for the stage A selection or the gate"}
+    for j, r in out["label_free"].items():
+        print("judge", j, {k: r[k] for k in ["kendall_tau", "spearman_rho", "regret", "trained_on", "independent"]},
+              "pick", r["pick"], flush=True)
 
     t0 = time.time()
     runs = []
@@ -344,6 +351,29 @@ def lora_k1(teachers):
     print("teachers:", teachers, members, "| pick:", out["pick"])
     print("gate:", "PASS" if out["gate"]["pass"] else "FAIL", "-", K1_GATE)
     print(f"peak VRAM {out['peak_vram_gb']:.2f} GB, peak RAM {out['peak_ram_gb']:.2f} GB, {out['seconds']['total'] / 60:.0f} min")
+
+
+def label_free(points, members):
+    """Could a judge have made the stage A selection without labels? points: one dict per
+    (config, epoch) with dense, macro_dense, judge and macro_judge from dev_eval. Per judge: rank
+    agreement of its nDCG with the real one, the point it would pick (first wins ties) and the
+    regret = real macro of the label pick minus real macro of the judge pick (>= 0)."""
+    from scipy.stats import kendalltau, spearmanr
+
+    from moe_lora.experts import JUDGES
+
+    real = [p["macro_dense"] for p in points]
+    best = max(real)
+    out = {}
+    for j, ms in JUDGES.items():
+        est = [p["macro_judge"][j] for p in points]
+        pick = max(points, key=lambda p: p["macro_judge"][j])
+        out[j] = {"kendall_tau": float(kendalltau(est, real).statistic), "spearman_rho": float(spearmanr(est, real).statistic),
+                  "kendall_tau_per_dataset": {n: float(kendalltau([p["judge"][j][n] for p in points], [p["dense"][n] for p in points]).statistic)
+                                              for n in points[0]["dense"]},
+                  "pick": {k: pick[k] for k in ["lr", "tau", "n_neg", "epoch", "macro_dense"]}, "regret": best - pick["macro_dense"],
+                  "trained_on": set(ms) <= set(members), "independent": not set(ms) & set(members)}
+    return out
 
 
 def _git(*args):

@@ -126,6 +126,19 @@ entra: nenhuma pergunta de teste é buscada nem avaliada.
   denso base.
 - Portão, fixado antes de rodar: a média das sementes no dev, só denso, acima do denso base em pelo
   menos 2 dos 3 datasets e a média dos três acima da do base. Os p-valores são informativos.
+- Juiz sem rótulo (só observação): o professor poderia ter feito a escolha do estágio A sem rótulos?
+  Nas perguntas de dev, cada um dos 50 candidatos da fusão recebe como nota o z-score positivo do
+  professor arredondado (max(0, round(z))); fora dos candidatos, nota 0. Três juízes: gte, granite
+  e o conjunto dos dois. Toda avaliação no dev mede também o nDCG@10 do denso contra essas notas, e
+  após o estágio A o run reporta, por juiz, o tau de Kendall e o rho de Spearman entre esse nDCG e
+  o real sobre os 96 pontos (config, época), o tau por dataset, o ponto que o juiz escolheria e o
+  arrependimento (média real da escolha com rótulos menos a da escolha do juiz). Não muda a
+  seleção, o estágio B nem o portão. Um juiz que também treinou o aluno é circular (o aluno
+  aprende a imitá-lo); por isso o run `--teachers gte` registra o granite como juiz independente.
+  Dois limites: um documento que o aluno traz para o top-10 de fora dos 50 candidatos conta como
+  nota 0, o que favorece quem fica perto do modelo base (`judged10` registra a parcela do top-10
+  que foi julgada); e o juiz não é totalmente livre de rótulo, porque o peso da fusão que define
+  os candidatos foi escolhido com os rótulos do dev.
 - Os três adaptadores do estágio B ficam em `cache/adapters/k1_<professores>_seed<i>/` (formato
   PEFT), como controle da fase seguinte. Grava `runs/lora_k1_<professores>.json`.
 
