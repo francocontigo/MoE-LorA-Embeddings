@@ -351,7 +351,42 @@ capacidade: a grade da memória, os ajustes dos vetores livres e o tau {0,05; 0,
 depois de diagnósticos no dev inteiro. A metade `report` do SciFact tem só 50 perguntas. Grava `runs/lora_3b_<professores>.json`
 depois de cada braço treinado (o `base` e a memória entram na gravação final), no mesmo arquivo.
 
-Resultado: a preencher pelo run.
+Resultado com o gte (`runs/lora_3b_gte.json`, commit `de17234`, T4 do Kaggle, 44 minutos, pico de
+1,61 GB de VRAM e 3,55 GB de RAM, nenhum par faltando). nDCG@10 denso na metade `report` do dev
+(162 / 50 / 250 perguntas), média e desvio de 3 sementes onde há treino; p-valor pareado contra o
+base em NFCorpus / SciFact / FiQA:
+
+| Braço | NFCorpus | SciFact | FiQA | Média | Diferença na média | p contra o base |
+|---|---|---|---|---|---|---|
+| base | 33,48 | 78,12 | 41,27 | 50,96 |  |  |
+| k1 (fase 3) | 35,01 ± 0,17 | 76,44 ± 0,60 | 41,61 ± 0,23 | 51,02 | +0,06 | 0,018 / 0,439 / 0,670 |
+| wise | 34,96 ± 0,17 | 78,45 ± 0,38 | 42,00 ± 0,12 | 51,80 | +0,85 | 0,001 / 0,818 / 0,244 |
+| capacity | 35,13 ± 0,09 | 77,46 ± 0,12 | 42,12 ± 0,24 | 51,57 | +0,61 | 0,002 / 0,702 / 0,272 |
+| twostage | 32,33 ± 0,09 | 78,32 ± 0,56 | 39,62 ± 0,18 | 50,09 | -0,87 | 0,063 / 0,935 / 0,044 |
+| memória sobre o base | 34,30 | 78,77 | 41,87 | 51,65 | +0,69 | 0,013 / 0,603 / 0,033 |
+| memória sobre o capacity | 35,75 ± 0,32 | 78,63 ± 0,91 | 41,98 ± 0,68 | 52,12 | +1,16 | <0,001 / 0,755 / 0,351 |
+
+Escolhas feitas na metade `select`: `wise` com lambda 0,5; `capacity` com lr 3e-4, tau 0,05, sem
+negativos aleatórios e **1 época**; `twostage` com lr 1e-4 e 4 épocas; memória sobre o base com
+k = 50 e lambda 0,25; memória sobre o `capacity` (o melhor braço treinado na `select`) com k = 20 e
+lambda 0,25. Conferências gravadas no run: lambda = 1 reproduz o `k1` e lambda = 0 reproduz o base
+com diferença 0,0; o LoRA de capacidade pegou 72 módulos, sem o pooler; os sha256 dos adaptadores
+da fase 3 batem com os locais.
+
+- Menos ajuste rende mais. O `wise` escolheu metade do adaptador da fase 3 (+0,85 contra +0,06 do
+  adaptador inteiro), e o LoRA maior rende mais com 1 época só. Os dois sinais dizem o mesmo: o
+  aluno da fase 3 passa do ponto, e o que ele aprende sobre os 50 candidatos só vale para a busca
+  no corpus inteiro em dose pequena.
+- A regressão aos vetores livres piora (-0,87). Os vetores livres são soluções de cada pergunta e
+  não se generalizam como alvo de uma função do texto. Fica registrada como resultado negativo.
+- A memória de perguntas passadas ajuda sem treinar o encoder (+0,69 sobre o base) e soma por
+  cima do melhor aluno treinado: a memória sobre o `capacity` é o melhor sistema até aqui, +1,16
+  na média.
+- Os ganhos só são significativos no NFCorpus (e a memória sobre o base no FiQA). No SciFact a
+  metade `report` tem 50 perguntas e nada se distingue do base.
+- Pela regra da fase (melhor média na `select`), o aluno da fase 4 seria a memória sobre o
+  `capacity` (48,59 na `select`, contra 48,56 do `wise`, praticamente empatados). A decisão final
+  espera a rodada com o conjunto gte + granite, que é o professor registrado.
 
 Fusão dos candidatos: `run.py fusion-dev` documenta no dev, com evidência, a lista que os
 professores reordenam. Para o denso, o BM25, a fusão convexa denso+BM25 e a fusão convexa
