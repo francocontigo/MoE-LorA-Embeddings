@@ -780,6 +780,38 @@ evaluation, which is the closest to the enterprise setting, is not implemented.
 
 ---
 
+### 7.14 External critique (2026-11-28) and where each point stands
+
+An outside reading of the repository raised four points. Recorded here with the evidence, because a
+reviewer will raise the same ones.
+
+1. **Student capacity bottleneck.** Agreed; it is our own diagnosis (C7). Two corrections: the
+   "+3 to +8" figure is the free-vector ceiling (section 6.1), not the teacher's rerank gain; and a
+   free vector per question is a transductive upper bound, not a function of the question text, so
+   it shows the student underfits but does not by itself prove that rank 8 lacks capacity (the
+   optimisation, the backbone dropout or the target could be at fault). Phase 3b separates these:
+   `capacity` (r=16 on all linears, dropout off), `twostage` (easier target), `wise` (step size).
+2. **Recall@50 ceiling.** Partly a misreading. (a) The top-50 limits only the training signal
+   (which documents the teacher scores); the student is a dense retriever over the full corpus at
+   query time. (b) The depth was chosen for labelling cost (pairs per question), not VRAM.
+   (c) NFCorpus has many relevant judgments per dev question (median 19, mean 35.2), so its 17.1%
+   recall@50 is mostly a property of the qrels; recall capped at k is 29.0%. (d) The binding limit
+   is not the list: the oracle nDCG@10 of the top-50 is 58.60 / 99.00 / 69.85, far above the
+   teacher (35.69 / 77.32 / 49.19) and above the supervised tier-3 numbers. Deeper lists raise the
+   oracle ceiling to 65.11 / 99.00 / 76.18 at top-100 and 70.83 / 99.00 / 82.10 at top-200
+   **[diag]** (dev, dense+BM25 fusion, `scratchpad/diag_depth.py`; should be folded into
+   `fusion-dev`). Decision: keep 50; revisit (teacher optimisation 2 in the plan, top-100) only if a
+   student gets close to the teacher's rerank level, since it doubles the labelling cost.
+3. **Frozen document tower.** A deliberate trade-off (no re-indexing per expert). The free-vector
+   diagnostic shows the frozen space still allows +3.05 / +2.12 / +8.48 on dev, so the asymmetry is
+   not what limits the current student. The cost of freezing should still be measured once as a
+   labelled reference that breaks the requirement (train or adapt both towers and re-index), since
+   the literature figure we planned to cite for it is not confirmed (section 7.12).
+4. **Hyper-parameter sensitivity.** Agreed. Phase 3 selected on the full dev (not a half), and the
+   ensemble run lost 0.84 macro points from stage A to fresh seeds; on FiQA 82/96 (gte) and 66/96
+   (ensemble) grid points are below base. Phase 3b selects on the `select` half and reports on
+   `report`; `wise` with lambda < 1 and the memory arms target the over-shooting directly.
+
 ## 8. Related work map
 
 Titles, first authors and years were checked against the arXiv abstract pages (arXiv API, ids
