@@ -7,6 +7,7 @@ import glob
 import os
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 
@@ -30,6 +31,8 @@ before = {p: os.path.getmtime(p) for p in glob.glob(f"{REPO}/cache/**", recursiv
 sh("pip", "install", "-q", "uv")
 sh("uv", "sync", "--frozen", cwd=REPO)
 sh("nvidia-smi")
+GPU_MEM = ["nvidia-smi", "--query-gpu=memory.used,memory.total", "--format=csv"]
+sh(*GPU_MEM)
 
 proc = subprocess.Popen(["uv", "run", "python", *COMMAND], cwd=REPO, start_new_session=True,
                         env={**os.environ, "PYTHONUNBUFFERED": "1"})
@@ -37,14 +40,28 @@ try:
     code = proc.wait(timeout=BUDGET_S)
 except subprocess.TimeoutExpired:
     # ponytail: this out-of-budget path has not run for real yet; every run so far ended on its own
-    os.killpg(proc.pid, signal.SIGKILL)  # uv and the python under it: nothing may still write the cache
-    proc.wait()
+    os.killpg(proc.pid, signal.SIGINT)  # KeyboardInterrupt: python unwinds, sqlite drops the open transaction
+    try:
+        proc.wait(timeout=120)
+    except subprocess.TimeoutExpired:
+        pass
     code = 124
+try:  # uv and the python under it: nothing may still write the cache
+    os.killpg(proc.pid, signal.SIGKILL)
+except ProcessLookupError:
+    pass
+proc.wait()
 print("command exit code:", code, flush=True)
+subprocess.run(GPU_MEM)  # no check: a failure here must not lose the output below
 
 os.makedirs(f"{OUT}/cache", exist_ok=True)
-for p in glob.glob(f"{REPO}/cache/**", recursive=True):  # only what this run wrote or changed
-    if os.path.isfile(p) and before.get(p) != os.path.getmtime(p):
+for p in glob.glob(f"{REPO}/cache/**", recursive=True):  # only what this run wrote or changed, and any journal
+    if os.path.isfile(p) and (before.get(p) != os.path.getmtime(p) or p.endswith(("-journal", "-wal"))):
+        if p.endswith(".sqlite"):  # read-only: a hot journal is reported here and recovered where both are opened
+            try:
+                print(p, "integrity_check:", sqlite3.connect(f"file:{p}?mode=ro", uri=True).execute("PRAGMA integrity_check").fetchall(), flush=True)
+            except sqlite3.Error as e:
+                print(p, "integrity_check failed:", e, flush=True)
         dst = os.path.join(OUT, os.path.relpath(p, REPO))
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         shutil.copy2(p, dst)
