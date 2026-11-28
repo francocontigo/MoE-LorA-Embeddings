@@ -264,6 +264,27 @@ o experimento só mede.
   SciFact o grupo `new` tem só de 34 a 40 perguntas por repetição, então o p-valor ali tem pouco
   poder. Cada repetição sorteia outro retrato: o desvio mistura a variação do treino com a do sorteio.
 
+Resultado (`runs/drift_gte.json` e `runs/drift_ensemble.json`, GTX 1650, 11 e 12 minutos; diferença
+de nDCG@10 para o base, média de 3 repetições, NFCorpus / SciFact / FiQA):
+
+| Professores | Grupo | Adaptador do retrato | Adaptador da fase 3 (corpus inteiro) |
+|---|---|---|---|
+| gte | `new` | +0,57 / +1,69 / -0,36 | +0,63 / +2,16 / +0,04 |
+| gte | `old` | +0,47 / -0,30 / -0,20 | +0,81 / -0,23 / +0,16 |
+| gte + granite | `new` | +0,47 / +1,24 / -0,71 | +0,29 / +1,35 / -0,61 |
+| gte + granite | `old` | +0,15 / +1,37 / -0,53 | +0,36 / +1,19 / -0,60 |
+
+- Nos documentos novos, o adaptador que não os viu fica a no máximo 0,5 ponto do que viu o corpus
+  inteiro, para os dois professores. Não há sinal de que o adaptador perca efeito em documento
+  indexado depois do treino.
+- Mas o efeito dos dois adaptadores é pequeno e quase nunca significativo: dos 18 p-valores
+  (`new`, adaptador do retrato contra o base), só dois ficam abaixo de 0,05, um a favor
+  (SciFact) e um contra (FiQA). Inconclusivo; o teste fica informativo quando houver um aluno com
+  ganho real (repetir com o aluno escolhido na fase 3b).
+- `runs/drift_ensemble.json` registra `git_dirty` verdadeiro: no início do run o único arquivo
+  alterado era este README (o resultado da fase 3 ainda não commitado); o código era o do commit
+  `2abdb00`.
+
 ## Um aluno melhor (fase 3b)
 
 ```
