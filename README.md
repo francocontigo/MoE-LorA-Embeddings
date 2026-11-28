@@ -184,6 +184,25 @@ o experimento só mede.
   SciFact o grupo `new` tem só de 34 a 40 perguntas por repetição, então o p-valor ali tem pouco
   poder. Cada repetição sorteia outro retrato: o desvio mistura a variação do treino com a do sorteio.
 
+## Rodando no Kaggle
+
+As rodadas longas de GPU também rodam na GPU gratuita do Kaggle (T4), com o mesmo código e o mesmo
+limite de 2 GB: `cap_vram()` calcula o limite como fração da placa, então vale em qualquer GPU. A
+vazão medida lá é a da T4, não a da GTX 1650.
+
+- `kaggle_run.py` é o script de um notebook do tipo script, com GPU e internet ligadas e o dataset
+  privado do cache anexado. Ele clona este repo no commit indicado em `COMMIT`, copia o cache do
+  dataset para `cache/`, instala pelo `uv.lock`, roda um comando do `run.py` com limite de tempo e
+  deixa na saída o que o comando escreveu ou mudou em `cache/` e a pasta `runs/`.
+- A saída é gravada também quando o comando falha. Como as notas dos professores vão para o sqlite
+  a cada 2.048 pares, uma rodada de rotulagem interrompida é retomada pela seguinte.
+- Depois de cada rodada: baixar a saída, conferir (integridade do sqlite e contagem de pares
+  contra o cache local), juntar no `cache/` local e subir uma nova versão do dataset antes de
+  lançar a próxima. Os `runs/*.json` entram no git.
+- Entre a T4 e a GTX 1650 as notas do mesmo par diferem em até 1,4e-5 (medido em 296 mil pares do
+  gte). As listas de candidatos refeitas na T4 saíram idênticas no NFCorpus e no SciFact; no FiQA,
+  1 par em 88 mil conferidos ficou diferente. O cache guarda os dois.
+
 Os testes rodam sem GPU com `CUDA_VISIBLE_DEVICES=-1`; nesse caso `test_cuda_available` e
 `test_vram_cap` falham por não haver GPU, o que é esperado. Os professores continuam presos à CUDA:
 sem GPU, uma nota que falte no cache dá erro em vez de ser calculada na CPU.
