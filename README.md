@@ -7,6 +7,12 @@ mistura de experts que nasce de um conjunto de perguntas sem rótulo e cresce qu
 tipos novos de pergunta. Os embeddings dos documentos são calculados uma vez com o modelo base,
 então criar ou trocar um expert não exige reindexar o corpus.
 
+Estado em 29/11/2026: esse desenho não se sustentou no dev. Nenhum aprendiz no lado da consulta bate
+o modelo base na metade `report` do dev, e a memória de perguntas passadas ganha no denso e some no
+híbrido (seção "Depois da fase 4"). O dono soltou as premissas (decisão D22) e o projeto segue com
+o professor na consulta e rotulagem sem rótulo humano. Resumo e decisões em aberto:
+`docs/estado-e-decisao.md`; registro completo em inglês: `docs/research-log.md`.
+
 ## Limites de hardware
 
 Tudo roda dentro de 2 GB de VRAM e 8 GB de RAM, verificados por código em `moe_lora/evaluate.py`:
@@ -558,6 +564,66 @@ LoRAs por grupo ficou em lambda 1,0.
 - Mesmo o melhor sistema não é significativo na média dos três datasets (memória única contra o
   base: p = 0,21). Por dataset, só o NFCorpus é (p = 0,005); o SciFact tem 50 perguntas na
   `report`.
+
+## Depois da fase 4: diagnósticos, controles e mudança de premissas
+
+Depois da fase 4, uma árvore de decisão (D21 no `docs/research-log.md`) com regras fixadas antes de
+cada run decidiu o enquadramento. Todos os comandos abaixo escolhem na metade `select` e reportam na
+`report` (função `two_way`: as duas direções, com p-valor pareado ponderado como a média dos três
+datasets). Os que leem rótulos de treino ou reindexam o corpus gravam `breaks_premise` no JSON e
+servem só de referência. Nenhum toca o teste.
+
+Resultados, diferença para o base na média dos três datasets, metade `report`:
+
+| O que | Resultado | Fonte |
+|---|---|---|
+| Vetor de consulta livre por pergunta (teto transdutivo) | +5,52 (p = 0,0001) | `runs/free_ceiling_ensemble.json` |
+| Rocchio e CSLS | +0,19 e -0,22, sem significância | `runs/query_baselines.json` |
+| Twostage com o delta do LoRA encolhido | -0,04 | `runs/twostage_scaled_ensemble.json` |
+| Memória no denso / no híbrido (alpha do híbrido implantado) | +0,70 / -0,01; no LOO das 8.789 perguntas de treino +0,94 [0,65; 1,23] / +0,08 [-0,12; 0,27] | `runs/memory_lab_ensemble.json` |
+| Memória no híbrido com alpha escolhido na `select` | +0,04 [-0,37; 0,45]; LOO -0,09 [-0,26; 0,08] | `runs/memory_lab_ensemble.json` `hybrid_alpha` |
+| LoRA de consulta supervisionado (rótulos de treino) | -0,28 (p = 0,73) | `runs/lora_supervised.json` |
+| LoRA sem rótulo no bge-base (110M), contra o bge-base | -0,94 (p = 0,14) | `runs/lora_k1_base.json` |
+| Duas torres, ajuste completo supervisionado, reindexado (1 semente) | -1,71 (p = 0,12) | `runs/both_towers.json` |
+| Mapa no espaço de saída (baixo posto ou MLP) | 0,00 (p = 1,00); -0,70 contra a memória | `runs/output_adapter.json` |
+| Mapa de saída com lotes balanceados, contra o proporcional | -0,06 (p = 0,80) | `runs/output_adapter_balanced.json` |
+| LoRA da fase 3 com dropout do backbone desligado, contra ligado | -0,30 (p = 0,47) | `runs/k1_dropout.json` |
+| Melhor de 54 variantes da memória, no híbrido | +0,01; LOO -0,10 [-0,26; 0,06]; a regra mantém o caminho E | `runs/memory_variants.json` |
+| Diagnósticos da memória | rodando | `runs/memory_diagnostics.json` |
+
+- A memória não é cache de quase duplicatas (65,4% do ganho LOO vem de vizinhos com cosseno
+  ≥ 0,90, abaixo dos 70% da regra). O ganho no denso some no híbrido: o BM25 já cobre o que ela
+  corrige. Pela regra D21 o artigo nas premissas antigas é o estudo empírico (caminho E).
+- Nenhum aprendiz bate o base: nem com rótulos, nem num encoder maior, nem nas duas torres, nem no
+  espaço de saída. O limite é generalizar a correção do professor para perguntas novas.
+- Depois disso o dono soltou as premissas (D22, 29/11/2026): o professor pode entrar na consulta,
+  rótulos de treino podem ser usados como referência, os documentos podem ser reindexados e os
+  limites de 2 GB / 8 GB podem ser passados. Ficam: teste rodado uma vez, regras fixadas antes,
+  zero chamadas pagas. Plano em `docs/estado-e-decisao.md`.
+
+Comandos novos desde a fase 4 (nomes conferidos nas opções do `argparse` do `run.py`):
+
+```
+uv run python run.py free-ceiling [--teachers gte]     # teto do vetor livre por pergunta -> runs/free_ceiling_<professores>.json
+uv run python run.py fit-diag [--teachers gte]         # quanto o LoRA da fase 3 corta da perda, treino e dev -> runs/fit_diag_<professores>.json
+uv run python run.py query-baselines                   # Rocchio vetorial e CSLS, grade fixa -> runs/query_baselines.json
+uv run python run.py twostage-scaled [--teachers gte]  # twostage da 3b com o delta encolhido -> runs/twostage_scaled_<professores>.json
+uv run python run.py cpu-timing                        # tempos de CPU (prepare, vetores livres, época, codificação) -> runs/cpu_timing.json
+uv run python run.py memory-lab [--teachers gte]       # memória no híbrido, LOO, estratos, suavidade, alpha -> runs/memory_lab_<professores>.json
+uv run python run.py lora-supervised                   # LoRA de consulta com rótulos de treino (quebra premissa) -> runs/lora_supervised.json
+uv run python run.py lora-k1-base [--smoke]            # LoRA sem rótulo no bge-base (110M) -> runs/lora_k1_base.json (--smoke grava em cache/)
+uv run python run.py both-towers [--smoke]             # duas torres supervisionadas e reindexação (quebra premissa) -> runs/both_towers.json
+uv run python run.py k1-dropout                        # LoRA da fase 3 com dropout do backbone ligado e desligado -> runs/k1_dropout.json
+uv run python run.py output-adapter [--balanced]       # mapa no espaço de saída, baixo posto ou MLP -> runs/output_adapter[_balanced].json
+uv run python run.py memory-variants                   # 54 variantes da memória e regra do caminho M -> runs/memory_variants.json
+uv run python run.py memory-diagnostics                # dataset de fora, espaço dos vizinhos, acordo dos professores -> runs/memory_diagnostics.json
+uv run python run.py rerank-dev                        # professor na consulta: reordenar, fundir notas, cascatas, latência -> runs/rerank_dev.json
+```
+
+O `rerank-dev` usa o professor na consulta (permitido pelo D22) e está rodando. Regra fixada antes
+do resultado (`RR_RULE` no `run.py`): o melhor braço na `select` só vira candidato ao teste final
+se ganhar do híbrido por +0,5 ou mais na média da `report`, com p < 0,05, e com o IC do LOO acima
+de 0. O `memory-moe` da fase 4 está na seção anterior.
 
 ## Rodando no Kaggle
 

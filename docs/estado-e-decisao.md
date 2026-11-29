@@ -1,15 +1,17 @@
-# Estado do projeto e ponto de decisão (28/11/2026)
+# Estado do projeto e ponto de decisão (29/11/2026)
 
 Documento de parada: onde o projeto está, o que os resultados sustentam, os caminhos possíveis
-para o artigo, o orçamento de GPU e o que falta decidir. Os detalhes de cada fase estão no
+para o artigo, o orçamento de computação e o que falta decidir. Os detalhes de cada fase estão no
 `README.md` (português) e o material para o artigo em `docs/research-log.md` (inglês). Todo número
 abaixo vem de um arquivo em `runs/`, citado ao lado.
 
 ## Em uma frase
 
-Nesta escala (encoder de 33M, só a torre de consulta adaptada, índice de documentos congelado,
-treino sem rótulo humano), adaptar o encoder com LoRA não se sustenta, e o que funciona é uma
-memória de perguntas passadas, sem treino, com ganho pequeno.
+Nas premissas originais (encoder de 33M, índice de documentos congelado, treino sem rótulo humano),
+nenhum aprendiz bate o modelo base na metade `report` do dev, nem com rótulos, nem num encoder de
+110M, nem treinando as duas torres, nem no espaço de saída; a memória de perguntas passadas ganha no
+denso e some no híbrido. Por isso o dono soltou as premissas (D22, 29/11): o artigo passa a ser
+"primeiro estágio + professor + rotulagem sem rótulo humano".
 
 ## O que foi feito
 
@@ -21,19 +23,22 @@ memória de perguntas passadas, sem treino, com ganho pequeno.
 | 2b | Notas dos professores nas perguntas de treino (439 mil pares por professor) | feito, gte e granite | `runs/label_train_*.json` |
 | 3 | Um LoRA de consulta destilado (K=1) | portão aprovado no dev inteiro, ganho sem significância | `runs/lora_k1_*.json` |
 | ext. 1 | Juiz sem rótulo (o professor escolhendo a configuração) | tau de 0,53 a 0,67 com os rótulos | `runs/lora_k1_*.json` |
-| ext. 2 | Mudança do corpus (documentos indexados depois do treino) | inconclusivo | `runs/drift_*.json` |
+| ext. 2 | Mudança do corpus (documentos indexados depois do treino) | inconclusivo | `runs/drift_gte.json`, `runs/drift_ensemble.json` |
 | — | Justificativa da lista de candidatos | denso + BM25 tem o maior teto no dev | `runs/fusion_dev.json` |
 | 3b | Variações do aluno, dev dividido em metades `select` e `report` | só a memória se repete | `runs/lora_3b_*.json` |
 | 4 | Experts de memória por grupo de perguntas | portão reprovado: uma memória única basta | `runs/memory_moe_ensemble.json` |
-| 5 a 7 | Reatribuição, crescimento, teste final | não iniciadas | plano |
-
-A fase 4 foi refeita com a memória no centro por decisão tomada depois da fase 3b; a MoE de LoRAs do
-desenho original virou controle dentro dela.
+| A0 | Diagnósticos viram comandos (vetor livre, perda, Rocchio, CSLS, twostage escalado, tempos de CPU) | vetor livre +5,52 na `report`; o resto sem ganho | `runs/free_ceiling_*.json` e outros (log 5.10) |
+| A1 + A4 | Memória no híbrido, LOO nas 8.789 perguntas de treino, estratificação, suavidade | regra D21 disparou: some no híbrido, caminho E | `runs/memory_lab_ensemble.json` |
+| — | Sensibilidade ao peso da fusão (alpha) | nenhuma escolha justa de alpha dá ganho no híbrido | `runs/memory_lab_ensemble.json` `hybrid_alpha` |
+| A7, B1, B3, ext. 3 | Controles do negativo: LoRA supervisionado, bge-base, duas torres, mapa no espaço de saída, amostragem balanceada, dropout | nenhum bate o base | log 5.13 |
+| — | 54 variantes da memória (temperatura, PCA, portões) | regra mantém o caminho E | `runs/memory_variants.json` |
+| — | Diagnósticos da memória (deixar um dataset de fora, espaço dos vizinhos, acordo dos professores, estabilidade) | rodando | `runs/memory_diagnostics.json` |
+| 5 a 7 | Reatribuição, crescimento, teste final | 5 e 6 saíram; o teste vem depois do pré-registro | plano |
 
 ## Resultados principais
 
-nDCG@10 denso na metade `report` do dev (162 / 50 / 250 perguntas), com o conjunto gte + granite
-como professor, diferença para o modelo base (média dos três datasets 50,96):
+nDCG@10 denso na metade `report` do dev (162 / 50 / 250 perguntas), conjunto gte + granite como
+professor, diferença para o modelo base (média dos três datasets 50,96):
 
 | Sistema | Diferença na média | Fonte |
 |---|---|---|
@@ -44,44 +49,81 @@ como professor, diferença para o modelo base (média dos três datasets 50,96):
 | MoE de LoRAs por grupo (desenho original) | -0,10 | `runs/memory_moe_ensemble.json` |
 | Memória única de perguntas passadas | +0,60 (p = 0,21 na média; NFCorpus p = 0,005) | `runs/memory_moe_ensemble.json` |
 | Memória com 4 grupos | +0,64 (empata com a única, p = 0,71) | `runs/memory_moe_ensemble.json` |
-| Memória + MoE de LoRAs | +0,68 | `runs/memory_moe_ensemble.json` |
 
-Com o gte sozinho como professor, os mesmos braços dão resultados diferentes (o `capacity` vai a
-+0,61, a memória sobre ele a +1,16; `runs/lora_3b_gte.json`): os braços treinados mudam de sinal
-conforme o professor, a memória não (+0,69 com o gte, +0,60 com o conjunto).
+Controles do negativo (escolha na `select`, média das sementes na `report`, contra o base do mesmo
+encoder; "quebra premissa" = lê rótulos de treino ou reindexa, serve só de referência):
 
-Curva do tamanho do log (memória única, média na `report`): 10% das perguntas 50,66 (abaixo do
-base); 25% 51,19; 50% 51,26; 100% 51,56. O ganho cresce com o log e não achatou nas 8.789 perguntas
-de treino (`runs/memory_moe_ensemble.json`).
+| Controle | Quebra premissa | Sementes | Diferença na média (p) | Fonte |
+|---|---|---|---|---|
+| LoRA de consulta supervisionado (rótulos de treino), bge-small | sim | 3 | -0,28 (0,73) | `runs/lora_supervised.json` |
+| O mesmo LoRA sem rótulo no bge-base (110M), contra o bge-base | não | 3 | -0,94 (0,14) | `runs/lora_k1_base.json` |
+| As duas torres, ajuste completo supervisionado, corpus reindexado | sim | **1** | -1,71 (0,12) | `runs/both_towers.json` |
+| Mapa no espaço de saída, q' = norm(q + f(q)), estilo Q-REACT | não | 3 | 0,00 (1,00); -0,70 contra a memória (p = 0,09) | `runs/output_adapter.json` |
+| O mesmo mapa com lotes balanceados por dataset, contra o proporcional | não | 3 | -0,06 (0,80) | `runs/output_adapter_balanced.json` |
+| LoRA da fase 3 com o dropout do backbone desligado, contra ligado | não | 3 | -0,30 (0,47) | `runs/k1_dropout.json` |
+
+- Com rótulos de treino, o LoRA de consulta continua abaixo do base: os 12 pontos da grade ficam
+  abaixo dele na `select`. O sinal sem rótulo não é o que limita.
+- O bge-base sozinho é melhor que o bge-small (51,92 contra 50,96 na `report`), mas o LoRA perde
+  0,94 contra ele.
+- As duas torres sobem no NFCorpus (+1,76) e caem no SciFact e no FiQA. Uma semente só, cortada
+  para caber nas 3 h do Kaggle.
+- O mapa de saída ajusta a perda de treino tanto quanto o LoRA (corta 42% a 60% no treino e 28% a
+  46% no dev, contra 41% a 53% e 26% a 41% do LoRA, `runs/fit_diag_ensemble.json`) e transfere do
+  mesmo jeito. Os vetores livres cortam 81% a 92% (`runs/free_ceiling_ensemble.json`).
+- Leitura: o limite é generalizar a correção que o professor faz em cada pergunta para perguntas
+  novas, não a fonte do rótulo, a escala, a torre congelada ou a forma da perda.
+
+A memória no híbrido (denso + BM25), diferença para o base híbrido na média:
+
+| Como o peso da fusão (alpha) é escolhido | `report` | LOO (8.789 perguntas de treino) | Fonte |
+|---|---|---|---|
+| alpha do híbrido implantado (`runs/teacher_dev.json`) | -0,01 (p = 0,98) | +0,08 [-0,12; 0,27] | `runs/memory_lab_ensemble.json` |
+| alpha escolhido na `select`, por braço e dataset | +0,04 [-0,37; 0,45] | -0,09 [-0,26; 0,08] | `hybrid_alpha` |
+| melhor das 54 variantes na `select` (k 50, λ 0,25, portão em 0,7) | +0,01 [-0,39; 0,42] | -0,10 [-0,26; 0,06] | `runs/memory_variants.json` |
+| denso, para comparar (sem BM25) | +0,70 (p = 0,14) | +0,94 [0,65; 1,23] | `runs/memory_lab_ensemble.json` |
+
+Um alpha único para os dois braços chega a +1,44 na `report` em 0,9, mas é o melhor de 11 valores
+escolhido olhando a `report`, e mede sobretudo o base fora do próprio melhor alpha (1,17 abaixo
+dele, contra 0,21 da memória). Não é resultado.
 
 Referências de escala:
 
 - O professor reordenando o top-50 fica 1,38 / 2,99 / 6,41 pontos acima do melhor híbrido base no
-  dev inteiro (`runs/teacher_dev.json`): existe ganho a capturar, e o aluno captura pouco dele.
-- Um vetor de consulta livre por pergunta, ajustado ao professor, chega a +3,05 / +2,12 / +8,48 no
-  dev (diagnóstico em script do scratchpad, ainda sem comando no repo): o índice congelado não é o
-  teto.
+  dev inteiro (`runs/teacher_dev.json`): existe ganho a capturar, e nenhum aluno captura.
+- Um vetor de consulta livre por pergunta, ajustado ao professor, chega a +5,52 na média da
+  `report` (`runs/free_ceiling_ensemble.json`): o índice congelado não é o teto. É transdutivo
+  (usa o professor nas próprias perguntas avaliadas), um teto e não um método.
 - No teste da fase 1, o híbrido denso + BM25 do próprio base já faz 36,46 / 72,92 / 41,50, acima do
   arctic-embed-m-v2.0 (305M; 35,9 / 71,8 / 44,0 publicado) no NFCorpus e no SciFact
   (`runs/baselines.json`). Esse resultado é do base, não do método.
 
 ## O que os resultados sustentam
 
-| Afirmação | Estado |
-|---|---|
-| LoRA de consulta destilado sem rótulo melhora um encoder de 33M | **Não sustentada**: empata com o base na metade `report` |
-| Uma mistura de experts descobertos nas perguntas bate um adaptador único | **Não sustentada**: nem experts de memória nem de LoRA |
-| Uma memória de perguntas passadas, sem treino, melhora a busca | **Fraca**: +0,6 que se repete entre professores, significativa só no NFCorpus |
-| O ganho da memória cresce com o tamanho do log | **Indicada** pela curva, falta confirmar além de 100% |
-| O adaptador não perde efeito em documentos indexados depois | **Inconclusiva**: o efeito é pequeno demais para medir a perda |
-| O professor pode escolher a configuração sem rótulo | **Parcial**: ordena bem, mas custa de 0,2 a 0,6 ponto na escolha |
+| Afirmação | Estado | Fonte |
+|---|---|---|
+| LoRA de consulta destilado sem rótulo (esta receita) melhora o bge-small | **Não sustentada** | `runs/lora_3b_*.json` |
+| O negativo vem do sinal sem rótulo, da escala, da torre congelada ou da forma do adaptador | **Não sustentada**: supervisionado, 110M, duas torres e mapa de saída também não batem o base | log 5.13 |
+| Experts por grupo batem uma memória única | **Não sustentada** | `runs/memory_moe_ensemble.json` |
+| A memória melhora o denso | **Sustentada no LOO** (+0,94, IC 0,65 a 1,23); fraca na `report` (+0,60, p = 0,21) | `runs/memory_lab_ensemble.json`, `runs/memory_moe_ensemble.json` |
+| A memória melhora o híbrido | **Não sustentada**, nem com alpha escolhido na `select` nem com 54 variantes | `runs/memory_lab_ensemble.json`, `runs/memory_variants.json` |
+| A memória é um cache de quase duplicatas | **Não**: 65,4% do ganho LOO vem de vizinhos com cosseno ≥ 0,90, abaixo dos 70% da regra | `runs/memory_lab_ensemble.json` |
+| O ganho da memória cresce com o log | **Fraca**: o ponto de 100% é um só e o (k, λ) foi escolhido nele | `log_size_curve` |
+| O ganho se repete entre professores | **Fraca**: leituras correlacionadas (o gte está no conjunto) | `runs/lora_3b_*.json` |
+| O índice congelado não é o teto | **Sustentada** como teto transdutivo | `runs/free_ceiling_*.json` |
+| O professor escolhe a configuração sem rótulo | **Parcial** (tau 0,53 a 0,67; custa 0,22 a 0,60 ponto) | `runs/lora_k1_*.json` |
+| O adaptador não perde efeito em documentos indexados depois | **Inconclusiva** | `runs/drift_*.json` |
+| A memória vale em outros encoders | **Não testada** (o nó A3 não rodou depois da regra D21) | — |
 
 ## Ressalvas que valem para tudo
 
-- Tudo é no dev. O teste está reservado para a fase 7 e só roda uma vez.
+- Tudo é no dev. O teste roda uma vez só, depois do pré-registro.
 - A metade `report` do SciFact tem 50 perguntas; quase nada se distingue nela.
 - Parte das escolhas veio de diagnósticos no dev inteiro (grade da memória, ajustes dos vetores
   livres, escolhas da fase 3), o que favorece um pouco esses sistemas na metade `report`.
+- As duas torres (B3) têm uma semente só. Quando as duas direções da seleção escolhem configurações
+  diferentes (duas torres, mapa de saída), o número na direção inversa não vale e não é citado.
+- CPU e T4 diferem na terceira casa decimal da perda; em grades achatadas isso muda a escolha.
 - O granite pode ter visto esses datasets no treino; o card não lista todos os dados da IBM.
 - Treino em CUDA não é reproduzível bit a bit; pontos da grade mudam cerca de 0,1 entre rodadas.
 - Algumas citações do plano original não se confirmaram pelo resumo dos artigos e precisam de fonte
@@ -89,37 +131,67 @@ Referências de escala:
 
 ## Caminhos para o artigo
 
-| Caminho | O que é | O que falta | Custo | Risco |
-|---|---|---|---|---|
-| 1. Estudo empírico honesto | Os resultados negativos são o achado: adaptar só a consulta e usar MoE não ajuda em 33M sem rótulo, ao contrário do que trabalhos com modelos de 566M para cima reportam; a memória entra como alternativa barata | Teste final (fase 7) com sistemas fixados; transformar os diagnósticos em comandos; refazer as citações | menos de 1 h de GPU | baixo; venue mais modesta (workshop, Findings, reprodutibilidade) |
-| 2. Artigo centrado na memória | Mostrar que a memória cresce com mais perguntas, usando perguntas geradas a partir dos documentos (estilo GPL) e rotuladas pelo professor | Gerar e rotular as perguntas, curva estendida, depois o teste final | 6 a 8 h de T4 | médio: a curva sobe devagar (+0,37 de 25% para 100%) e perguntas geradas não são o log real |
-| 3. Mudar o cenário | Base maior, as duas torres, ou alguns rótulos, onde a literatura mostra ganho | Projeto novo em boa parte | indefinido | pode quebrar o limite de 2 GB e a premissa de não reindexar |
+O caminho E (estudo empírico) é o estado atual nas premissas antigas: as regras fixadas antes dos
+runs (D21) descartaram os caminhos centrados na memória.
 
-Para uso em empresa, a memória é implantável já: não treina nada, apagar uma pergunta é apagar uma
-linha, e cada correção é explicável pelas perguntas vizinhas que a geraram. O ganho de +0,6, sozinho,
-é modesto para justificar a adoção.
+| Caminho | O que é | Estado |
+|---|---|---|
+| E. Estudo empírico (premissas antigas) | Nenhum aprendiz no lado da consulta bate o base na `report`; os controles (supervisionado, 110M, duas torres, mapa de saída) mostram que o negativo não é da fonte do rótulo nem da escala; a memória ganha no denso e o BM25 já cobre esse ganho. O negativo vale para estas receitas; os controles dizem até onde ele vai além delas | resultados prontos no dev; falta o teste |
+| Depois do D22: primeiro estágio + professor + rotulagem sem rótulo humano | O professor entra na consulta (reordenar, cascata), os documentos podem ser reindexados, e o método continua sem rótulo humano: o professor rotula perguntas do log e perguntas sintéticas. Rótulos de treino entram só como referência e na curva de eficiência | plano abaixo |
+
+A memória não treina o encoder, mas cada pergunta nova do log custa as notas de dois juízes em 50
+pares (cerca de 2,8 s de T4 ou 4,6 a 7,5 s de GTX 1650, pelas vazões de `runs/label_train_*.json`
+e `runs/teacher_dev.json`) e um vetor livre de 60 passos. Apagar uma pergunta é apagar uma linha.
+Ela serve a uma busca só densa (por exemplo, embedding de API fechada sem índice léxico), caso que a
+regra do híbrido não cobre.
+
+### Próxima etapa (plano, sem resultados)
+
+1. `rerank-dev` (rodando): reordenar com o professor, fundir as notas do professor com o primeiro
+   estágio e cascatas (professor só em parte das perguntas) sobre o híbrido, com e sem memória, no
+   dev e no LOO, medindo a latência. Regra fixada antes do resultado (`RR_RULE` no `run.py`): o
+   melhor braço na `select` só vira candidato ao teste se ganhar do híbrido por +0,5 ou mais na
+   média da `report`, com p < 0,05, e com o IC do LOO acima de 0.
+2. Bloco L, rotulagem (o método continua sem rótulo humano):
+   - L1 (CPU): qualidade das pseudo-notas dos professores contra os rótulos de treino; notas suaves
+     contra notas duras.
+   - L2 (Kaggle, ~7 h): perguntas sintéticas a partir dos documentos (doc2query, estilo GPL)
+     rotuladas pelos dois professores; as duas torres treinadas nelas, com o corpus reindexado; as
+     mesmas perguntas aumentam o log da memória.
+   - L3: curva de eficiência de rótulos: supervisionado com 1%, 10% e 100% dos rótulos de treino
+     contra o método sem rótulo.
+3. No Kaggle também: notas do professor nos candidatos do teste e no top-100 do dev e do teste
+   (~3,5 h); as duas torres com uma receita melhor e 3 sementes (~2 a 3 h).
+4. Depois: pré-registro (`docs/preregistration.md`) e a rodada única do teste; talvez uma
+   validação externa num 4º dataset do BEIR.
 
 ## Orçamento de computação
 
 | Recurso | Usado | Restante | Observação |
 |---|---|---|---|
-| GPU do Kaggle (T4) | 8,37 h | 21,63 h de 30 h | renova em 05/12/2026 00:00 UTC (04/12, 21h em Brasília); conferido com `kaggle quota` |
-| GPU local (GTX 1650) | — | livre | por pedido do dono do projeto, fica livre até nova ordem |
+| GPU do Kaggle (T4) | 11,19 h | 18,81 h de 30 h | renova em 05/12/2026 00:00 UTC (04/12, 21h em Brasília); conferido com `kaggle quota`; até ~14 h reservadas para os blocos do D22 |
+| CPU local (i7-11800H) | cerca de 9 h | — | os `seconds.total` gravados nos runs de CPU somam 3,78 h; o resto são rodadas refeitas e seções anteriores que o arquivo não guarda mais |
+| GPU local (GTX 1650) | — | até 1 GB de VRAM liberado pelo dono (D21) | |
 | Chamadas pagas (APIs, modelos) | 0 | — | tudo roda com modelos abertos |
+| Agentes | cerca de 20 | — | |
 
 Uso do Kaggle por rodada: rotulagem do granite 3,93 h; rotulagem do gte (FiQA) 1,65 h; fase 3b com o
 gte 0,76 h e com o conjunto 0,73 h; fase 3 com o conjunto 0,57 h e com o gte 0,54 h; fase 4 0,16 h;
-teste de ambiente 0,03 h. Duas rodadas ficaram presas na fila e foram apagadas sem consumir cota. O
-Kaggle permite duas sessões de GPU ao mesmo tempo; de manhã rodaram duas juntas, à tarde só uma por
-vez (as outras ficaram na fila).
+teste de ambiente 0,03 h; duas torres 1,68 h (`runs/both_towers.json`); LoRA no bge-base 0,69 h
+(`runs/lora_k1_base.json`, terceira tentativa: as anteriores pararam no limite de VRAM e foram
+corrigidas com codificação em lote 8, commit `5cb0c77`, e gradient checkpointing). O que falta para
+fechar os 11,19 h são tentativas interrompidas, sem arquivo em `runs/`.
 
 ## Decisões em aberto
 
-1. Qual dos três caminhos é o artigo.
-2. Se o teste final entra agora ou depois de mais uma tentativa (ele roda uma vez só).
-3. Prazo disponível para o artigo.
-4. Se a extensão 3 aprovada antes (adaptador no vetor de saída, pensando em embeddings de API
-   fechada) ainda faz sentido, dado que o adaptador nos pesos não se sustentou.
+1. **Métrica primária do teste (N1):** denso ou híbrido. O híbrido é o sistema implantado; depois do
+   D22, a comparação primária pode passar a ser o primeiro estágio com o professor.
+2. **Posicionamento (N7):** TTT-Embed e Q-REACT (2026) já destilam o reordenador num resíduo de
+   consulta sem rótulo sobre índice congelado. O artigo é comparativo, não de mecanismo novo; os dois
+   PDFs precisam ser relidos antes de escrever.
+3. **Prazo** disponível para o artigo: define se o bloco L entra inteiro.
+4. **4º dataset:** se entra uma validação externa num dataset do BEIR que não foi usado em nenhuma
+   escolha.
 
 ## Onde está cada coisa
 

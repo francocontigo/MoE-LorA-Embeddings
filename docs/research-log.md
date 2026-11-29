@@ -2,8 +2,10 @@
 
 This log is the raw material for a paper. It records every design decision, the evidence behind
 it, the alternatives that were considered, the results so far (positive and negative), and the
-threats to validity. It is written from the repository state at commit `2abdb00`
-(2026-11-28 13:48 -0300).
+threats to validity. It was first written from the repository state at commit `2abdb00`
+(2026-11-28 13:48 -0300) and last updated on 2026-11-29 at `5cb0c77`, with result files that the
+next commit adds (`runs/output_adapter*.json`, `runs/memory_variants.json`, `runs/k1_dropout.json`,
+`runs/lora_k1_base.json`).
 
 Conventions:
 
@@ -29,8 +31,15 @@ Conventions:
 | ext. 2 | Corpus change (drift) | none | measured with gte; inconclusive | `runs/drift_gte.json` (`7d8cb07`) |
 | 3b | A better student (arms on dev halves) | none | measured with both teachers: trained arms unstable; the memory replicates (+0.69 / +0.60 over base) | `runs/lora_3b_gte.json` (`9ec7d0e`), `runs/lora_3b_ensemble.json` (`60f45fe`) |
 | 4 | Memory experts (redesigned after 3b) | clustered memory > pooled memory, macro p < 0.05, K > 1 | **failed**: a single pooled memory suffices; gain grows with log size | `runs/memory_moe_ensemble.json` (`ed66c6f`) |
-| 5-7 | Reassignment, growth, final test | see plan | not started; scope under discussion | the plan |
-| ext. 3 | Output-vector adapter for closed API embeddings | none | not started | the plan |
+| A0 | Diagnostics as commands | none | done | section 5.10 |
+| A1 + A4 | Memory in the hybrid, LOO, strata, smoothness | D21 rule: hybrid ≥ +0.2 and LOO CI above 0 | **failed**: path E (empirical study) | `runs/memory_lab_ensemble.json` (`2d50bbc`), section 5.11 |
+| — | Hybrid alpha sensitivity | none | done: no fair alpha choice gives a hybrid gain | `runs/memory_lab_ensemble.json` `hybrid_alpha` (`4d962d4`), section 5.12 |
+| A7, B1, B3, ext. 3 | Controls for the phase 3 negative (supervised, 110M, both towers, output-space map, balancing, dropout) | none | done: none beats base on `report` | section 5.13 |
+| — | Memory variants (temperature, PCA, gates) | D21-style rule in `settings.rule` | **failed**: path E kept | `runs/memory_variants.json`, section 5.14 |
+| — | Memory diagnostics (LODO, neighbour space, teacher agreement, stability) | same rule | pending | `runs/memory_diagnostics.json`, section 5.15 |
+| — | Premises dropped (D22); teacher at query time, labelling blocks | rules fixed per run | planned | section 10.0 |
+| 5-7 | Reassignment, growth, final test | see plan | 5 and 6 dropped; final test after pre-registration | the plan |
+| ext. 3 | Output-vector adapter for closed API embeddings | none | done (Q-REACT-style low-rank / MLP map): 0.00 vs base | `runs/output_adapter.json`, section 5.13 |
 
 ---
 
@@ -58,13 +67,17 @@ Language: English first. Evaluation: BEIR nDCG@10 on NFCorpus, SciFact and FiQA-
 
 | # | Claim | Current support |
 |---|---|---|
-| C1 | A query-only LoRA distilled from a cross-encoder on an unlabelled question log improves a 33M dense retriever without re-indexing. | **Weak, dev only.** gte-only teacher: +0.96 / +0.03 / +0.40 dense nDCG@10 (macro +0.46), paired p = 0.043 / 0.986 / 0.545 (`runs/lora_k1_gte.json`). The registered main teacher (ensemble) has not been run yet. |
+| C1a | A query-only LoRA distilled from a cross-encoder on an unlabelled question log (this recipe) improves a 33M dense retriever without re-indexing. | **Not supported.** On the full dev it looked like +0.46 (gte) / +0.49 (ensemble) (`runs/lora_k1_*.json`), but on the `report` half it is +0.06 / −0.04 (`runs/lora_3b_*.json`, section 5.7). |
+| C1b | The negative is specific to the label source, the encoder size, the frozen document tower or the loss shape. | **Not supported** (section 5.13). Supervised query LoRA (train qrels) −0.28 macro on `report` (`runs/lora_supervised.json`); the same label-free LoRA on bge-base (110M) −0.94 vs bge-base itself (`runs/lora_k1_base.json`); both towers fine-tuned with train qrels and re-indexing −1.71, one seed (`runs/both_towers.json`); an output-space map 0.00 (`runs/output_adapter.json`). No learner beats its base on `report`. |
 | C2 | A mixture of query-side experts discovered from the questions beats a single generalist adapter. | **Not supported** (phase 4, section 5.8): neither memory experts nor LoRA experts beat a single pooled memory. |
 | C3 | New experts can be added for new question types without hurting old ones. | **Not tested** (phase 6). |
 | C4 | Tier 1: beat every published model of the same size and the best hybrid of the base model. Tier 2: beat models 4-10x larger. Tier 3 (NV-Embed-v2, supervised): recorded, not promised. | **Not tested** (test split reserved for phase 7). Note: on the phase 1 harness check, the base hybrid alone is already at or above the tier 1 single-model numbers (section 5.1), so tier 1 must be read as "beat the base hybrid". |
 | C5 | A query adapter trained on a corpus snapshot still helps on documents indexed later, with no retraining. | **Inconclusive** (`runs/drift_gte.json`, section 5.6). |
 | C6 | The teacher can replace dev labels for model selection (label-free judge). | **Partial.** Kendall tau 0.56-0.67 with real dev nDCG over 96 grid points; choosing by the judge costs 0.22-0.60 of a 0.83 macro gain (`runs/lora_k1_gte.json`). |
-| C7 | The frozen document index is not what limits query-side adaptation; the student is. | **Diagnostic only [diag]** (section 6). Not a paper result until the diagnostics become repo commands. |
+| C7 | The frozen document index is not what limits query-side adaptation; the student is. | **First half supported** by a command: free query vectors reach +5.52 macro on `report` (`runs/free_ceiling_ensemble.json`, section 5.10). Second half refined by 5.13: no student tried (LoRA, supervised LoRA, larger encoder, output map) turns the per-question corrections into a function of new questions. |
+| C8 | The query-side memory improves the deployed hybrid (dense + BM25). | **Not supported.** Dense LOO +0.94 [0.65, 1.23] but hybrid LOO +0.08 [−0.12, 0.27] at the deployed alpha (section 5.11), +0.04 [−0.37, 0.45] on `report` with alpha picked on `select` and −0.09 [−0.26, 0.08] on LOO at those alphas (section 5.12); 54 variants do not change this (section 5.14). |
+| C9 | The memory transfers to other encoders (closed API embeddings). | **Not tested** (node A3 not run after the D21 rule fired). |
+| C10 | A label-free output-space map (Q-REACT-style low-rank or MLP correction of the query vector) improves the dense retriever. | **Not supported**: 0.00 macro vs base, −0.70 vs the memory (p = 0.09) (`runs/output_adapter.json`, section 5.13). |
 
 ---
 
@@ -452,6 +465,24 @@ Found and fixed:
 - **Resources:** local CPU; local GPU allowed up to 1 GB of VRAM by the owner (2026-11-28) for
   document encoding and training; local RAM budget 10 GB across parallel processes. The method's
   own caps (2 GB VRAM, 8 GB RAM per process) are unchanged.
+- **Outcome:** A1 fired the rule (5.11); path E. A2, A3 and A6 were not run. A5 closed (5.10). A7,
+  B1 and B3 ran as controls (5.13). The memory variants (5.14) and diagnostics (5.15) re-tested the
+  rule with the same thresholds.
+
+### D22. Premises dropped (2026-11-29, owner)
+- **Decision:** after 5.11-5.14, the setting's premises are relaxed for the next blocks. Allowed
+  from now on: the teacher at query time (re-ranking, cascades); train relevance labels; changing
+  and re-indexing document embeddings; exceeding the 2 GB VRAM / 8 GB RAM caps. Kept: the test
+  split is run once; every decision rule is fixed before its run; zero paid calls.
+- **Why:** every query-side learner and every memory variant failed on `report` under the old
+  premises (5.12-5.14), while the teacher reranking the top-50 is +1.38 / +2.99 / +6.41 over the
+  best base hybrid (5.2). The useful question becomes how to get the teacher's gain at a lower
+  cost, and how labels change the picture, not how to adapt the query tower alone.
+- **Consequence:** the results under the old premises stay as they are (path E). The article
+  becomes "first stage + teacher + label-free labelling": the method itself stays label-free;
+  labels are used only for references and curves. Plan in 10.0. Kaggle budget for the new blocks:
+  up to ~14 h of the 18.81 h left (`kaggle quota` on 2026-11-28: 11.19 h used of 30, renews
+  2026-12-05 00:00 UTC).
 
 ---
 
@@ -836,6 +867,136 @@ query with its own log row masked; train qrels are read **only to score LOO** (o
   memory gives a real dense gain (+0.94 LOO) that BM25 fusion already covers". Open for the owner:
   this does support the memory for dense-only deployments (e.g. a closed embedding API with no
   lexical index), which the hybrid rule did not cover.
+- The alpha bullet above is now the `hybrid_alpha` section of the same file; see 5.12.
+
+### 5.12 Hybrid alpha sensitivity of the memory
+
+Code `693f52e`, result in `runs/memory_lab_ensemble.json` `hybrid_alpha` (committed in `4d962d4`,
+CPU). The dense memory pick (k 50, λ 0.25) at every alpha in {0, 0.1, ..., 1}; memory minus base,
+x100, 95% normal CI, sign-flip p, macro weighted 1 / (3 x n). The LOO hybrid sweep matches the
+LOO hybrid of 5.11 exactly where they overlap (`check_loo_hybrid_max_abs_diff` 0.0).
+
+| Row | How alpha is chosen | Report half | LOO (8,789 train questions) | Fair? |
+|---|---|---|---|---|
+| (a) | per dataset and per arm on `select` (base 0.7 / 0.6 / 0.8; memory 0.7 / 0.6 / 0.7) | +0.47 / −0.25 / −0.09, **macro +0.04 [−0.37, 0.45]**, p = 0.84 | — | yes |
+| (b) | the alphas of (a), applied to LOO | — | +0.29 / +0.25 / −0.82, **macro −0.09 [−0.26, 0.08]**, p = 0.29 | yes |
+| oracle | per arm on the reported questions themselves | macro +0.47 [−0.63, 1.57], p = 0.41 | macro +0.15 [−0.05, 0.36], p = 0.14 | no, upper bound |
+| shared | one alpha for both arms, 11 values | macro −0.17 to +1.44 (+0.70 at alpha 1, dense only) | macro −0.02 to +0.94 | no, best-of-11 |
+
+- The fair rows give no hybrid gain. FiQA is negative on LOO in every row with fixed alphas
+  (−0.82 at the alphas of (a)).
+- The shared-alpha row peaks at alpha 0.9 (report +1.44 [0.34, 2.53], p = 0.006; LOO +0.77
+  [0.50, 1.04]). It is the best of 11 values chosen after seeing `report`, so it is not a result.
+  It mostly measures the base running off its own best alpha: at 0.9 the base is 1.17 below its
+  report-oracle macro (50.61 vs 51.78) while the memory is 0.21 below its own (52.05 vs 52.26).
+  With each arm at its own best alpha (oracle row) the gap is +0.47.
+- Reading: the memory's dense gain and the BM25 contribution overlap; no alpha chosen without
+  looking at the reported questions recovers it. Rule D21 stands.
+
+### 5.13 Controls for the phase 3 negative
+
+Question: is the negative of 5.7 a property of the label-free signal, of the 33M encoder, of the
+frozen document tower, of the in-weights LoRA, or of the training recipe? All rows: dense nDCG@10,
+pick on `select` by `two_way` over (config, epoch) at seed 0, then seeds at that pick; numbers are
+the seed mean on the `report` half vs the untrained base of the same encoder; macro-weighted
+sign-flip p. Rows marked "breaks premise" read train qrels (and B3 re-indexes); they are
+references, not candidate methods.
+
+| Control | Breaks premise | Where, time | Seeds | Report Δ N / S / F | **Report macro Δ (p)** | Reverse | Same pick both ways | Source |
+|---|---|---|---|---|---|---|---|---|
+| A7 supervised query LoRA, bge-small (oracle targets from train qrels) | yes, train qrels | CPU, 1.09 h | 3 | −0.42 / −0.51 / +0.08 | **−0.28 (0.73)** | −0.17 (0.83) | yes | `runs/lora_supervised.json` (`693f52e`, results `4d962d4`) |
+| B1 label-free LoRA on bge-base-en-v1.5 (110M) vs bge-base | no | Kaggle T4, 0.69 h | 3 | +0.09 / −2.93 / +0.02 | **−0.94 (0.14)** | −0.42 (0.55) | yes | `runs/lora_k1_base.json` (`6ca27cb`) |
+| B3 both towers, full fine-tune, supervised, re-indexed | yes, train qrels and re-indexing | Kaggle T4, 1.68 h | **1** | +1.76 / −3.98 / −2.93 | **−1.71 (0.12)** | not valid (picks differ) | no | `runs/both_towers.json` (`693f52e`, results `4d962d4`) |
+| Output-space map q' = norm(q + f(q)), low-rank r 16 / 64 or MLP (Q-REACT-style) | no | CPU, 0.13 h | 3 | +0.23 / −0.04 / −0.19 | **0.00 (1.00)** | not valid (picks differ) | no | `runs/output_adapter.json` |
+| Output map with balanced dataset sampling, vs proportional | no | CPU, 0.08 h | 3 | −0.28 / +0.35 / −0.25 | **−0.06 (0.80)** | — | — (no grid) | `runs/output_adapter_balanced.json` |
+| Phase 3 LoRA, backbone dropout off vs on | no | CPU, 1.33 h | 3 | −1.16 / −0.12 / +0.39 | **−0.30 (0.47)** | — | — (no grid) | `runs/k1_dropout.json` |
+
+Details per row:
+
+- **A7.** Target per train question: p = grade / sum of grades over its relevant documents, with
+  relevant documents missing from the 50 candidates appended (93,871 / 37 / 5,365 appended).
+  Pick lr 1e-4, tau 0.05, 256 negatives, 3 epochs. Seed std of the report macro 0.20. All 12 grid
+  points are below base on `select` (best 46.90 vs base 47.22). With train labels the same LoRA
+  recipe still does not beat base: the label source is not what limits it.
+- **B1.** bge-base with its own document embeddings, teacher z-scores over the bge-small hybrid
+  top-50 (cached, no new pair scored), LoRA r 8 on query and value, gradient checkpointing, tau and
+  negatives of the phase 3 pick. Pick lr 1e-4, tau 0.02, 4 epochs. The larger encoder alone is
+  better (bge-base report macro 51.92 vs bge-small 50.96), but its LoRA loses 0.94 against it,
+  mostly on SciFact (−2.93, p = 0.07). Earlier attempts stopped at the VRAM cap; fixed by encoding
+  documents at batch 8 (`5cb0c77`) and gradient checkpointing. Commit `6ca27cb` is on
+  `origin/main`.
+- **B3.** bge-small, both towers with shared weights, InfoNCE at tau 0.05 with one relevant
+  document and one non-relevant hybrid-top-50 document per question, corpus re-encoded at every
+  evaluation. Grid lr {2e-5, 5e-5} x 3 epochs. One seed only, cut to fit the 3 h Kaggle budget.
+  Select→report pick lr 5e-5, 2 epochs: seed-0 grid −2.74 (p = 0.03), seed mean (one seed) −1.71
+  (p = 0.12). The reverse direction picks lr 2e-5, 1 epoch, so its +1.91 / +2.22 are measured on
+  the half that chose the seed configuration and are not valid. NFCorpus goes up (+1.76), SciFact
+  and FiQA go down. No seed std exists; A7's macro std (0.20) is the nearest reference.
+- **Output map.** One adapter shared by the three datasets, trained on the base train embeddings
+  (the encoder never runs in training), distillation loss as phase 3 at tau 0.02 with 256
+  negatives. Grid low-rank r {16, 64} and MLP (hidden = 384) x lr {1e-3, 3e-3} x 20 epochs, read
+  every 5. Pick MLP, lr 1e-3, 10 epochs. Against the memory on the same report questions: −0.70
+  [−1.50, 0.10], p = 0.09. In the hybrid at `select` alphas: −0.24 [−1.37, 0.89]. Loss reduction at
+  the training tau 0.02: train 53 / 60 / 42%, dev 42 / 46 / 28% (N / S / F); the phase 3 LoRA cuts
+  47 / 53 / 41% and 38 / 41 / 26% (`runs/fit_diag_ensemble.json`); free vectors cut 81 / 91 / 92%
+  of the dev loss (`runs/free_ceiling_ensemble.json` `fit_loss`, tau 0.05, so the comparison is
+  approximate). The map fits the training objective about as well as the LoRA and transfers the
+  same way.
+- **Balanced sampling.** Equal batches per dataset at the output-map pick: −0.06 vs proportional
+  (p = 0.80) and −0.06 vs base (p = 0.93). FiQA's 63% share of the train questions is not why the
+  learners fail.
+- **Dropout.** The phase 3 ensemble pick (no grid), trained on CPU with the backbone in train mode
+  (as phase 3) or in eval mode. Dropout on: −0.26 vs base (p = 0.77; seed std 0.53); dropout off:
+  −0.55 (p = 0.52; std 0.21). Off vs on −0.30 (p = 0.47), with NFCorpus −1.16 (p = 0.001).
+  Turning dropout off does not help. The pick comes from the phase 3 full-dev selection, which
+  includes `report`.
+
+Reading: no learner beats its base on `report`, label-free or supervised, 33M or 110M, query
+tower or both towers, in the weights or in the output space. Each fits its training objective
+partly and moves many questions both ways (5.9). The limit is generalising the teacher's
+per-question correction to new questions, not the label source, the scale, the frozen tower or the
+loss shape. Caveats: B3 has one seed; A7 and B3 use one recipe each; B1 is one larger encoder of
+the same family.
+
+### 5.14 Memory variants
+
+Code at `5cb0c77` with uncommitted changes (`git_dirty` true), result `runs/memory_variants.json`
+(CPU, 0.45 h). Rule written in `settings.rule` before any result: one variant is picked on
+`select` by hybrid macro at `select` alphas; path M reopens only if its `report` hybrid gain is
+≥ +0.2 macro AND its LOO hybrid CI is above 0.
+
+Grid (54 configurations): k {20, 50} x λ {0.25, 0.5} x weights softmax(sim / T) with T {0.01,
+0.025, 0.05, 0.1, 0.2} or uniform (24); and at k 50, T 0.05, λ {0.25, 0.5}: PCA of the residuals to
+{8, 32, 128, full} components, hard or soft gates on the nearest-neighbour cosine at θ {0.6, 0.7,
+0.8, 0.9}, and an agreement gate (mean pairwise cosine of the top-k residuals) at the `select`
+quartiles (30). Checks: λ 0 equals base exactly; the k 50, λ 0.25, T 0.05 row equals `memory_lab`
+exactly; full PCA equals no PCA.
+
+| | Report macro Δ vs base | LOO macro Δ |
+|---|---|---|
+| Pick: k 50, λ 0.25, T 0.05, hard gate θ 0.7 (hybrid) | +0.01 [−0.39, 0.42], p = 0.96 (+0.43 / −0.30 / −0.09) | hybrid −0.10 [−0.26, 0.06], p = 0.21 |
+| Same pick, dense | +0.50 [−0.36, 1.36], p = 0.27 | dense +0.94 [0.65, 1.23] |
+| Best dense variant on `select` (k 20, λ 0.25, T 0.025) | dense +0.66, p = 0.19 | — |
+
+Decision (`decision` in the file): report gain < +0.2 and LOO CI not above 0, so **path E stays**.
+The variants go to the paper as a robustness table. The top of the `select` ranking is flat (the
+six best are within 0.10 macro), so the pick is close to arbitrary.
+
+### 5.15 Memory diagnostics (pending)
+
+`run.py memory-diagnostics` (code at `5cb0c77` with uncommitted changes) is running;
+`runs/memory_diagnostics.json` holds only its settings and rule so far. What it will answer:
+
+- leave-one-dataset-out memory (log restricted to the target dataset, to the other two, or full)
+  and the share of each question's neighbours from its own dataset (descriptive);
+- neighbour space: dense, TF-IDF, or reciprocal-rank fusion of the two;
+- teacher agreement: Kendall tau between gte and granite per train question; log rows below the
+  10% or 25% quantile filtered out, or weights multiplied by max(tau, 0);
+- residual stability: free vectors refitted on 3 random 40-of-50 candidate subsets; the mean of the
+  subset residuals as a memory.
+
+Rule (`settings.rule`): among the memory arms one is picked on `select` by hybrid macro; path M
+reopens only if its `report` hybrid gain is ≥ +0.2 and its LOO hybrid CI is above 0.
 
 ---
 
@@ -997,7 +1158,10 @@ in the tier table; that is not like for like.
 ### 7.12 Literature numbers used for design
 Several design numbers in the plan's evidence table are not confirmed from abstracts (section 8),
 and two of the cited works (Molavi et al. 2606.31413; Lee et al. 2602.04998) are about LLM
-fine-tuning or reasoning, not retrieval. They justify design choices, not claims.
+fine-tuning or reasoning, not retrieval. They justify design choices, not claims. The phrase
+"unlike works with 566M models and up" was dropped from the state document (2026-11-29): the
+number is not in the abstract of Jain et al., and it mixed scale with labels; A7 and B1 (5.13) now
+test labels and scale directly.
 
 ### 7.13 Scope
 Three small English datasets, one 33M base model, two 150M teachers. The plan's joint-corpus
@@ -1044,6 +1208,48 @@ With the per-query std of the memory-vs-base difference on dev (5.9) and the tes
 dataset and 0.55 on the macro. Power on the macro is 33% / 52% / 71% / 86% for a true effect of
 0.3 / 0.4 / 0.5 / 0.6. The dev report-half effect was +0.60 after a 0.79 → 0.60 select-to-report
 shrinkage. Recompute with the LOO std (block A1) before pre-registering the test.
+
+### 7.16 Second external review (2026-11-29) and where each point stands
+
+An outside reviewer read the repository after 5.12 and suggested the checks below (the table also
+lists the baselines the review asked about that were already in place). Where each one stands:
+
+| Suggestion | Status | Evidence |
+|---|---|---|
+| Deeper candidate lists | answered by existing runs | the top-50 oracle is already 58.60 / 99.00 / 69.85, far above the teacher (`runs/fusion_dev.json`); free query vectors fitted on the same top-50 reach +5.52 macro on `report` (`runs/free_ceiling_ensemble.json`). The top-50 signal is not the bottleneck; the students are (5.13) |
+| Hard negatives | answered by design | distillation is already over the teacher-scored hybrid top-50, i.e. hard negatives, plus 256 random ones; B3 adds one non-relevant top-50 document per question as an explicit hard negative |
+| Rocchio / CSLS baselines | answered | `runs/query_baselines.json` (5.10) |
+| Supervised upper bound | answered | A7 and B3 (5.13) |
+| Backbone dropout | run | `runs/k1_dropout.json`: off vs on −0.30 (5.13) |
+| Dataset balancing | run | `runs/output_adapter_balanced.json`: −0.06 vs proportional (5.13) |
+| Memory variants (temperature, uniform, PCA, gates) | run | `runs/memory_variants.json`: path E kept (5.14) |
+| Leave-one-dataset-out memory | running | `runs/memory_diagnostics.json` (5.15) |
+| Neighbour space (lexical, fused) | running | same |
+| Teacher agreement (filter or weight) | running | same |
+| Residual stability | running | same |
+| Pairwise / LambdaRank loss | open | not run; all students use listwise KL or InfoNCE |
+| Learned gate | open | only fixed gates were tested (5.14) |
+| A 4th dataset for external validation at test time | open | owner decision (10.0) |
+
+### 7.17 Threats specific to the control and alpha runs (5.12-5.14)
+
+- **B3 has one seed.** Its seed mean is one seed; the only noise estimate is borrowed from A7
+  (macro std 0.20). The −1.71 must be read as one draw.
+- **Reverse direction when picks differ.** `two_way` reports select→report and report→select. When
+  the two directions pick different configurations (`same_pick_both_ways` false: B3, output map),
+  the seeds run only at the select→report pick, so the seed-mean report→select number is measured
+  on the half that chose the configuration. It is not a valid estimate and is not cited.
+- **The alpha 0.9 row.** The shared-alpha row at 0.9 (+1.44) is the best of 11 values chosen after
+  seeing `report`; it mostly reflects the base off its own best alpha (5.12). Not a result.
+- **CPU vs T4 near-ties.** Free vectors and training on CPU differ from the T4 in the third decimal
+  of the loss; on flat `select` grids this can change the pick (5.11: k 20 → k 50 on a 0.04 tie;
+  5.14: six configurations within 0.10). k1_dropout's "dropout on" arm (CPU) gives −0.26 vs base
+  where the T4 phase 3 adapters gave −0.04 (5.7); the difference is within its seed std (0.53).
+- **Uncommitted code.** `runs/output_adapter*.json`, `runs/memory_variants.json` and
+  `runs/k1_dropout.json` record `git_dirty` true at `5cb0c77`: the code that produced them was not
+  committed when they ran and must go into the same commit as the results.
+- **Kaggle runs record no GPU name.** B1 and B3 ran on a T4 by the Kaggle runner; the JSONs record
+  peak VRAM (1.67 and 1.75 GB) but not the device.
 
 ## 8. Related work map
 
@@ -1154,6 +1360,21 @@ uv run python run.py lora-k1 [--teachers gte]  # phase 3 -> runs/lora_k1_<teache
 uv run python run.py drift [--teachers gte]    # ext. 2 -> runs/drift_<teachers>.json (needs phase 3 outputs)
 uv run python run.py fusion-dev                # -> runs/fusion_dev.json
 uv run python run.py lora-3b [--teachers gte]  # phase 3b -> runs/lora_3b_<teachers>.json (needs phase 3 outputs)
+uv run python run.py memory-moe [--teachers gte]       # phase 4 -> runs/memory_moe_<teachers>.json
+uv run python run.py free-ceiling [--teachers gte]     # A0 -> runs/free_ceiling_<teachers>.json
+uv run python run.py fit-diag [--teachers gte]         # A0 -> runs/fit_diag_<teachers>.json
+uv run python run.py query-baselines                   # A0 -> runs/query_baselines.json
+uv run python run.py twostage-scaled [--teachers gte]  # A5 -> runs/twostage_scaled_<teachers>.json
+uv run python run.py cpu-timing                        # A0 -> runs/cpu_timing.json
+uv run python run.py memory-lab [--teachers gte]       # A1 + A4 + alpha -> runs/memory_lab_<teachers>.json
+uv run python run.py lora-supervised                   # A7 -> runs/lora_supervised.json (reads train qrels)
+uv run python run.py lora-k1-base [--smoke]            # B1 -> runs/lora_k1_base.json (smoke: cache/)
+uv run python run.py both-towers [--smoke]             # B3 -> runs/both_towers.json (train qrels, re-indexing)
+uv run python run.py k1-dropout                        # -> runs/k1_dropout.json
+uv run python run.py output-adapter [--balanced]       # ext. 3 -> runs/output_adapter[_balanced].json
+uv run python run.py memory-variants                   # -> runs/memory_variants.json
+uv run python run.py memory-diagnostics                # -> runs/memory_diagnostics.json
+uv run python run.py rerank-dev                        # 10.0 -> runs/rerank_dev.json (teacher at query time)
 ```
 
 `run.py report` (plan, phase 7: regenerate README tables from `runs/*.json`) does not exist yet.
@@ -1198,9 +1419,15 @@ uv run python run.py lora-3b [--teachers gte]  # phase 3b -> runs/lora_3b_<teach
 | `runs/label_train_granite.json` | `67ef80d` | `2abdb00` | T4 **[README]** |
 | `runs/lora_k1_gte.json` | `bfcbefd` | `9989883` | T4 **[README]** |
 | `runs/drift_gte.json` | `4d226f6` | `7d8cb07` | not recorded |
-| `runs/fusion_dev.json` | `fb3b978` | `7c6db02` | not recorded |
+| `runs/fusion_dev.json` | `a5449a9` (first `fb3b978`) | `735c6fe` (first `7c6db02`) | CPU |
+| `runs/memory_lab_ensemble.json` | `693f52e` | `2d50bbc`, `hybrid_alpha` in `4d962d4` | CPU |
+| `runs/lora_supervised.json` | `693f52e` | `4d962d4` | CPU |
+| `runs/both_towers.json` | `693f52e` | `4d962d4` | Kaggle T4 (not recorded in the file) |
+| `runs/lora_k1_base.json` | `6ca27cb` | next commit | Kaggle T4 (not recorded in the file) |
+| `runs/output_adapter.json`, `runs/output_adapter_balanced.json`, `runs/memory_variants.json`, `runs/k1_dropout.json` | `5cb0c77`, `git_dirty` true | next commit | CPU |
 
-All recorded `git_dirty` are false. Recommendation: record the GPU name in every run JSON.
+Recorded `git_dirty` is true in `runs/drift_ensemble.json` (only the README was modified, see the
+README) and in the four files at `5cb0c77` (7.17); false elsewhere. Recommendation: record the GPU name in every run JSON.
 
 - Numbers in this log that are **not** in `runs/*.json` (source in brackets): the six diagnostic
   groups of section 6 [diag]; CUDA rerun variation ~0.1 [README]; cross-GPU score difference
@@ -1219,6 +1446,40 @@ study; memory-centred paper with synthetic questions to extend the log-size curv
 the compute budget (Kaggle GPU 8.37 h used, 21.63 h left of 30 h, reset 2026-12-05 00:00 UTC) and the
 open decisions: `docs/estado-e-decisao.md` (Portuguese). Phases 5-7 below are on hold until then; the
 test split is still untouched.
+
+**Update (2026-11-29).** The D21 tree ran (5.10-5.14) and ended in path E under the old premises.
+The owner then dropped the premises (D22). Sections 10.1-10.4 are kept as the historical record;
+the current plan is 10.0.
+
+### 10.0 Plan after D22 (plan, not results)
+
+1. **`rerank-dev` (running).** Teacher re-ranking, score fusion of teacher and first stage
+   (β in {0, 0.1, ..., 1}), and cascades (teacher only on the least certain share of the
+   questions, by label-free margin or entropy of the first-stage scores) over the hybrid first
+   stage, with and without the memory, on dev and LOO, with CPU latency. Rule fixed before the
+   results (`RR_RULE` in `run.py`): the best arm on `select` becomes the candidate method for the
+   pre-registered test only if its `report` gain over the hybrid is ≥ +0.5 macro with p < 0.05 and
+   its LOO CI is above 0.
+2. **Block L, labelling.** The method stays label-free; labels give references and curves.
+   - L1 (CPU): quality of the teachers' pseudo-labels against the train qrels; soft vs hard
+     pseudo-labels.
+   - L2 (Kaggle, ~7 h): GPL-style synthetic questions (doc2query) labelled by the two teachers;
+     both towers trained on them and the corpus re-indexed; the same questions also grow the
+     memory log.
+   - L3: label-efficiency curve: supervised training with 1%, 10% and 100% of the train qrels
+     against the label-free method.
+3. **Kaggle, also:** teacher scores for the test candidates and the top-100 on dev and test
+   (~3.5 h); both towers with a better recipe and 3 seeds (~2-3 h).
+4. **Then:** `docs/preregistration.md` (systems, one primary comparison, metric, power, frozen
+   hyper-parameters) and the single test run. Possible external validation on a 4th BEIR dataset.
+
+Open owner decisions: primary metric of the test (dense or hybrid, N1); positioning against
+TTT-Embed and Q-REACT (N7); deadline; whether a 4th dataset is used.
+
+**Cost ledger to 2026-11-29:** paid calls 0. Kaggle T4 11.19 h used of 30 (`kaggle quota`), 18.81 h
+left, up to ~14 h planned for the blocks above. Local CPU about 9 h in total (the `seconds.total`
+recorded in the CPU run files sum to 3.78 h; the rest is reruns and earlier sections whose time
+each file no longer holds). About 20 agent sessions.
 
 
 ### 10.1 Immediate
