@@ -7296,12 +7296,14 @@ RR_ENTROPY_T = 0.05
 RR_CPU_PAIRS, RR_CPU_BATCH = 100, 16
 
 
-def first_stage_top(d, bm, s, a, k, chunk=1000):
+def first_stage_top(d, bm, s, a, k, chunk=1000, qids=None):
     """Return the top-k of the dense+BM25 convex fusion.
 
     Top-k of convex(dense top-1000 of the query embeddings d, BM25 runs
     bm, a), the run sweep scores: (doc ids per query, [n, k] numpy
-    scores, each row descending).
+    scores, each row descending). qids (the query id per row of d):
+    a document whose id equals its query's id is dropped first, the
+    BEIR / MTEB ignore_identical_ids rule (external validation only).
     """
     import numpy as np
 
@@ -7309,9 +7311,15 @@ def first_stage_top(d, bm, s, a, k, chunk=1000):
 
     ids, sc = [], []
     for c in range(0, len(d), chunk):
-        for r in convex(
-            search(d[c : c + chunk], s["docs"]), bm[c : c + chunk], a
+        for j, r in enumerate(
+            convex(search(d[c : c + chunk], s["docs"]), bm[c : c + chunk], a)
         ):
+            if qids is not None:
+                r = {
+                    i: v
+                    for i, v in r.items()
+                    if s["doc_ids"][i] != qids[c + j]
+                }
             top = sorted(r, key=r.get, reverse=True)[:k]
             assert len(top) == k, "fewer than k fused documents"
             ids.append([s["doc_ids"][i] for i in top])
@@ -11020,6 +11028,332 @@ def final_test(smoke=False):
         print("checks", out["checks"])
 
 
+EX_ALPHA, EX_BETA, EX_K = 0.7, 0.6, 50
+EX_ARMS = ["hybrid", "rerank_gte", "fuse_gte", "cascade_margin_fuse_gte_0.5"]
+EX_PRIMARY, EX_REF = "fuse_gte", "hybrid"
+EX_SECONDARY = {
+    "fuse_gte_vs_rerank_gte": ("fuse_gte", "rerank_gte"),
+    "cascade_vs_hybrid": ("cascade_margin_fuse_gte_0.5", "hybrid"),
+}
+EX_HARNESS = ["bm25", "dense"]
+EX_PUBLISHED = {
+    "bm25": {
+        "scidocs": 15.8,
+        "arguana": 49.3,
+        "trec-covid": 62.3,
+        "touche2020": 33.1,
+    },
+    "dense": {
+        "scidocs": 20.52,
+        "arguana": 59.55,
+        "trec-covid": 75.90,
+        "touche2020": 26.04,
+    },
+}
+EX_FROZEN, EX_OUT, EX_PREREG = (
+    "runs/external_frozen.json",
+    "runs/external_test.json",
+    "docs/preregistration-external.md",
+)
+EX_SMOKE = {"datasets": ["arguana"], "questions": 4, "k": 10}
+
+
+def _drop_same_id(run, qid, doc_ids, k):
+    """Return the top-k doc ids of run without the query's own id.
+
+    run {document index: score}; the BEIR / MTEB ignore_identical_ids
+    rule, as in first_stage_top(qids=...).
+    """
+    keep = {i: v for i, v in run.items() if doc_ids[i] != qid}
+    return [doc_ids[i] for i in sorted(keep, key=keep.get, reverse=True)[:k]]
+
+
+def freeze_external(smoke=False):
+    """Freeze every external-validation arm without reading any grade.
+
+    The held-out datasets (data.EXTERNAL, docs/preregistration-
+    external.md): bge-small dense + BM25 convex at EX_ALPHA, top EX_K
+    (first_stage_top, the query's own id dropped), every pair scored by
+    gte (score_pairs non-strict, then re-read strictly: nothing
+    dropped), and the ranked lists of EX_ARMS: hybrid, rerank_gte
+    (fuse_order beta 1), fuse_gte (beta EX_BETA) and the cascade that
+    fuses only the half of the questions with the smallest first-stage
+    margin (uncertainty, cascade). Also the BM25 and dense top-10 for
+    the harness check against EX_PUBLISHED. Only the query ids of the
+    test qrels are read (data.test_qids), never a grade. Saved after
+    each dataset, Touché last: past the 8 GB RAM cap it raises and the
+    other datasets stay on disk. smoke: EX_SMOKE (one small dataset, a
+    few questions, top 10), written to cache/.
+    """
+    cap_vram()
+    import numpy as np
+    from sentence_transformers import SentenceTransformer
+
+    from moe_lora.data import EXTERNAL, load_external, test_qids
+    from moe_lora.evaluate import DEVICE
+    from moe_lora.index import (
+        DENSE_BATCH,
+        DENSE_MODEL,
+        DENSE_QUERY_PROMPT,
+        DENSE_REVISION,
+        bm25,
+        doc_embeddings,
+        search,
+    )
+    from moe_lora.teacher import ENSEMBLE, teacher_run
+
+    gte = ENSEMBLE[0]
+    names = EX_SMOKE["datasets"] if smoke else list(EXTERNAL)
+    k = EX_SMOKE["k"] if smoke else EX_K
+    path = "cache/external_frozen_smoke.json" if smoke else EX_FROZEN
+    start = time.time()
+    out = {
+        "git_commit": _git("rev-parse", "HEAD"),
+        "git_dirty": bool(
+            _git("status", "--porcelain", "-uall", "--", ".", ":!runs")
+        ),
+        "smoke": smoke,
+        "datasets": {n: EXTERNAL[n] for n in names},
+        "alpha": EX_ALPHA,
+        "beta": EX_BETA,
+        "k": k,
+        "arms": EX_ARMS,
+        "teacher": gte,
+        "settings": {
+            "first_stage": f"{DENSE_MODEL} (query prompt, fp32, "
+            "normalized) top-1000 + BM25 (index.bm25) top-1000, "
+            f"convex at alpha {EX_ALPHA}, top {k}; documents with the "
+            "query's own id dropped (ignore_identical_ids)",
+            "arms": "hybrid = first-stage order; rerank_gte = "
+            "fuse_order beta 1; fuse_gte = fuse_order beta "
+            f"{EX_BETA}; cascade_margin_fuse_gte_0.5 = fuse_gte on "
+            "the half of the questions with the largest "
+            "-(top-1 - top-10) first-stage score, hybrid elsewhere",
+            "harness": "BM25 and dense top-10 per question, own id "
+            "dropped, for the check against EX_PUBLISHED",
+            "qrels": "grades never read; question ids from the test "
+            "qrels file (data.test_qids)",
+        },
+        "questions": {},
+        "pairs": {},
+        "teacher_runs": {},
+        "cascade_fused": {},
+        "lists": {},
+        "harness": {},
+        "seconds": {},
+    }
+    _save(out, path)
+    model = SentenceTransformer(
+        DENSE_MODEL, revision=DENSE_REVISION, device=DEVICE
+    )
+    for n in names:
+        t0 = time.time()
+        d = load_external(n, qrels=False)
+        qids = test_qids(n)
+        qids = qids[: EX_SMOKE["questions"]] if smoke else qids
+        texts = [d["queries"][q] for q in qids]
+        docs = doc_embeddings(DENSE_MODEL, DENSE_REVISION, n, d["docs"])
+        q = model.encode(
+            texts,
+            prompt=DENSE_QUERY_PROMPT,
+            batch_size=DENSE_BATCH,
+            normalize_embeddings=True,
+            convert_to_numpy=True,
+        )
+        bm = bm25(d["docs"], texts)
+        s = {"docs": docs, "doc_ids": d["doc_ids"]}
+        ids, fs = first_stage_top(q, bm, s, EX_ALPHA, k, qids=qids)
+        dn = search(q, docs, k=11)
+        out["harness"][n] = {
+            "bm25": {
+                x: _drop_same_id(r, x, d["doc_ids"], 10)
+                for x, r in zip(qids, bm)
+            },
+            "dense": {
+                x: _drop_same_id(r, x, d["doc_ids"], 10)
+                for x, r in zip(qids, dn)
+            },
+        }
+        out["seconds"].setdefault("first_stage", {})[n] = time.time() - t0
+        t0 = time.time()
+        cands = {x: dict.fromkeys(i) for x, i in zip(qids, ids)}
+        n_pairs = sum(map(len, cands.values()))
+        _, st = teacher_run(gte, d, cands, f"{n}-external", strict=False)
+        run, _ = teacher_run(gte, d, cands, f"{n}-external")
+        if sum(map(len, run.values())) != n_pairs:
+            raise RuntimeError(f"{n}: pairs missing after scoring")
+        out["questions"][n], out["pairs"][n] = len(qids), n_pairs
+        out["teacher_runs"][n] = {
+            **st,
+            "wall_seconds": time.time() - t0,
+            "pairs_per_second": st["scored"] / st["seconds"]
+            if st["seconds"]
+            else None,
+        }
+        tm = np.array([[run[x][doc] for doc in i] for x, i in zip(qids, ids)])
+        ident = np.broadcast_to(np.arange(k), fs.shape)
+        fuse = fuse_order(fs, tm, EX_BETA)
+        pick = cascade(
+            np.zeros(len(qids)),
+            np.ones(len(qids)),
+            uncertainty(fs)["margin"],
+            0.5,
+        ).astype(bool)
+        orders = {
+            "hybrid": ident,
+            "rerank_gte": fuse_order(fs, tm, 1.0),
+            "fuse_gte": fuse,
+            "cascade_margin_fuse_gte_0.5": np.where(
+                pick[:, None], fuse, ident
+            ),
+        }
+        out["lists"][n] = {
+            x: {"arms": {a: [i[j] for j in o[r]] for a, o in orders.items()}}
+            for r, (x, i) in enumerate(zip(qids, ids))
+        }
+        out["cascade_fused"][n] = int(pick.sum())
+        out["seconds"].setdefault("teacher", {})[n] = time.time() - t0
+        peak_memory()
+        _save(out, path)
+        print(n, len(qids), "questions", out["teacher_runs"][n], flush=True)
+        del d, docs, bm, s
+    out["seconds"]["total"] = time.time() - start
+    out["versions"] = {lib: version(lib) for lib in LIBS}
+    _save(out, path)
+    print("sha256", _sha256(path))
+
+
+def external_test(smoke=False):
+    """Read the external test grades once and score every frozen arm.
+
+    The only reader of the external grades: per-query nDCG@10 of every
+    arm of runs/external_frozen.json (ranked_ndcg), primary fuse_gte vs
+    hybrid and EX_SECONDARY (paired_stats, macro weights 1 / (datasets
+    x n_dataset), sign-flip p 10,000 permutations seed 0, 95% CI), Holm
+    over the secondaries, and the BM25 / dense harness check against
+    EX_PUBLISHED within TOLERANCE. Refuses to run twice, on a dirty
+    tree, or without the matching frozen_sha256 line in
+    docs/preregistration-external.md (_final_guards). smoke: the smoke
+    frozen file, guards skipped, and stand-in grades (the hybrid's top
+    document relevant): no grade is read, the numbers mean nothing.
+    """
+    from statistics import mean
+
+    from moe_lora.data import load_external
+
+    frozen_path = "cache/external_frozen_smoke.json" if smoke else EX_FROZEN
+    path = "cache/external_test_smoke.json" if smoke else EX_OUT
+    dirty = bool(_git("status", "--porcelain", "-uall", "--", ".", ":!runs"))
+    prereg = (
+        None
+        if smoke
+        else {
+            "path": EX_PREREG,
+            "sha256": _final_guards(path, frozen_path, EX_PREREG, dirty),
+            "commit": _git("log", "-1", "--format=%H", "--", EX_PREREG),
+        }
+    )
+    with open(frozen_path) as f:
+        fr = json.load(f)
+    names = list(fr["lists"])
+    out = {
+        "git_commit": _git("rev-parse", "HEAD"),
+        "git_dirty": dirty,
+        "smoke": smoke,
+        "preregistration": prereg,
+        "frozen": {
+            "path": frozen_path,
+            "sha256": _sha256(frozen_path),
+            "git_commit": fr["git_commit"],
+            "git_dirty": fr["git_dirty"],
+        },
+        "datasets": names,
+        "primary": EX_PRIMARY,
+        "reference": EX_REF,
+        "settings": {
+            "metric": "nDCG@10 (pytrec_eval) of each frozen ranked list, "
+            "scored by rank (ranked_ndcg)",
+            "stats": "paired_stats: delta x100 per dataset and macro "
+            "(questions weighted 1 / (datasets x n_dataset)), 95% "
+            "normal CI, paired sign-flip p (10,000, seed 0)",
+            "secondary": f"{EX_SECONDARY}; Holm over their macro p",
+            "grades": "stand-in (smoke)" if smoke else "read here only, once",
+        },
+    }
+    pq = {a: {} for a in [*EX_ARMS, *EX_HARNESS]}
+    for n in names:
+        lists = fr["lists"][n]
+        if smoke:
+            qrels = {q: {v["arms"]["hybrid"][0]: 1} for q, v in lists.items()}
+        else:
+            qrels = load_external(n)["qrels"]["test"]
+            if set(lists) != set(qrels):
+                raise ValueError(f"{n}: frozen questions differ from qrels")
+        for a in EX_ARMS:
+            pq[a][n] = ranked_ndcg(
+                {q: v["arms"][a] for q, v in lists.items()}, qrels
+            )
+        for h in EX_HARNESS:
+            pq[h][n] = ranked_ndcg(fr["harness"][n][h], qrels)
+    qids = {n: list(fr["lists"][n]) for n in names}
+    out["ndcg10"] = {
+        a: {
+            **{n: 100 * mean(pq[a][n].values()) for n in names},
+            "macro": mean(100 * mean(pq[a][n].values()) for n in names),
+        }
+        for a in pq
+    }
+    out["primary_stats"] = paired_stats(pq[EX_PRIMARY], pq[EX_REF], qids)
+    out["secondary_stats"] = {
+        c: paired_stats(pq[a], pq[b], qids)
+        for c, (a, b) in EX_SECONDARY.items()
+    }
+    for c, p in zip(
+        EX_SECONDARY,
+        holm([out["secondary_stats"][c]["macro"]["p"] for c in EX_SECONDARY]),
+    ):
+        out["secondary_stats"][c]["macro"]["p_holm"] = p
+    out["harness_check"] = {
+        h: {
+            n: {
+                "here": out["ndcg10"][h][n],
+                "published": EX_PUBLISHED[h][n],
+                "diff": out["ndcg10"][h][n] - EX_PUBLISHED[h][n],
+                "pass": abs(out["ndcg10"][h][n] - EX_PUBLISHED[h][n])
+                <= TOLERANCE,
+            }
+            for n in names
+        }
+        for h in EX_HARNESS
+    }
+    out["per_query"] = {
+        a: {n: {q: round(v, 6) for q, v in by.items()} for n, by in p.items()}
+        for a, p in pq.items()
+    }
+    if not smoke and os.path.exists(path):
+        raise FileExistsError(path)
+    _save(out, path)
+
+    r = out["primary_stats"]["macro"]
+    print(
+        f"PRIMARY {EX_PRIMARY} vs {EX_REF}: macro {r['gain']:+.2f} "
+        f"[{r['ci95'][0]:.2f}, {r['ci95'][1]:.2f}] p {r['p']:.4f} |",
+        {n: round(out["primary_stats"][n]["gain"], 2) for n in names},
+    )
+    for c in EX_SECONDARY:
+        r = out["secondary_stats"][c]["macro"]
+        print(
+            f"{c:<26} macro {r['gain']:+.2f} [{r['ci95'][0]:.2f}, "
+            f"{r['ci95'][1]:.2f}] p {r['p']:.4f} p_holm {r['p_holm']:.4f}"
+        )
+    print(f"{'arm':<30}" + "".join(f"{n:>12}" for n in [*names, "macro"]))
+    for a, v in out["ndcg10"].items():
+        print(
+            f"{a:<30}" + "".join(f"{v[n]:>12.2f}" for n in [*names, "macro"])
+        )
+    print("harness", out["harness_check"])
+
+
 def _git(*args):
     """Return the stripped stdout of a git command."""
     return subprocess.run(
@@ -11081,6 +11415,8 @@ if __name__ == "__main__":
             "gpl-train",
             "freeze-test",
             "final-test",
+            "freeze-external",
+            "external-test",
         ],
     )
     parser.add_argument(
@@ -11094,8 +11430,8 @@ if __name__ == "__main__":
         "--smoke",
         action="store_true",
         help="lora-k1-base, both-towers, label-curve, gpl-data, "
-        "gpl-train, freeze-test and final-test only: a crash check "
-        "on a small subsample",
+        "gpl-train, freeze-test, final-test, freeze-external and "
+        "external-test only: a crash check on a small subsample",
     )
     parser.add_argument(
         "--balanced",
@@ -11112,10 +11448,13 @@ if __name__ == "__main__":
         "gpl-train",
         "freeze-test",
         "final-test",
+        "freeze-external",
+        "external-test",
     ]:
         parser.error(
             "--smoke is for lora-k1-base, both-towers, label-curve, "
-            "gpl-data, gpl-train, freeze-test and final-test only"
+            "gpl-data, gpl-train, freeze-test, final-test, "
+            "freeze-external and external-test only"
         )
     if args.balanced and args.command != "output-adapter":
         parser.error("--balanced is for output-adapter only")
@@ -11148,4 +11487,6 @@ if __name__ == "__main__":
         "gpl-train": lambda: gpl_train(args.smoke),
         "freeze-test": lambda: freeze_test(args.smoke),
         "final-test": lambda: final_test(args.smoke),
+        "freeze-external": lambda: freeze_external(args.smoke),
+        "external-test": lambda: external_test(args.smoke),
     }[args.command]()

@@ -1,7 +1,9 @@
-"""Load the three BEIR datasets and split their questions.
+"""Load the BEIR datasets and split their questions.
 
 REVISIONS pins the hub revision of each mteb/<name> repo, so document
-order and splits cannot change under us.
+order and splits cannot change under us. EXTERNAL pins the held-out
+datasets of the external validation (docs/preregistration-external.md):
+test split only, never used for any choice.
 """
 
 import hashlib
@@ -15,6 +17,12 @@ REVISIONS = {
     "fiqa": "5e59eeb3a7df6b85882112b747008547c21587ea",
 }
 DATASETS = list(REVISIONS)
+EXTERNAL = {
+    "scidocs": "490848228d0a9ca7a7244f5e77d8fe33e6df6974",
+    "arguana": "6c1bcf74b13dfd823aff056b79d4d93e702f19c7",
+    "trec-covid": "0724773f091de506941c2108e1647af956de07f7",
+    "touche2020": "a34f9a33db75fa0cbb21bb5cfc3dae8dc8bec93f",
+}
 SCIFACT_DEV_SIZE = 100
 SEED = 0
 PAIRS = [("train", "dev"), ("train", "test"), ("dev", "test")]
@@ -36,23 +44,12 @@ def load(name):
     dropped from the earlier split of each pair.
     """
     hub, rev = f"mteb/{name}", REVISIONS[name]
-    corpus = load_dataset(hub, "corpus", split="corpus", revision=rev)
-    doc_ids = list(corpus["_id"])
-    docs = [
-        f"{t} {x}".strip() for t, x in zip(corpus["title"], corpus["text"])
-    ]
-    q = load_dataset(hub, "queries", split="queries", revision=rev)
-    queries = dict(zip(q["_id"], q["text"]))
-    qrels = {}
-    for split in ["train", "dev", "test"]:
-        if split == "dev" and name == "scifact":
-            continue
-        rows = load_dataset(hub, "default", split=split, revision=rev)
-        qrels[split] = {}
-        for qid, did, score in zip(
-            rows["query-id"], rows["corpus-id"], rows["score"]
-        ):
-            qrels[split].setdefault(str(qid), {})[str(did)] = int(score)
+    doc_ids, docs, queries = _corpus_queries(hub, rev)
+    qrels = {
+        split: _qrels(hub, rev, split)
+        for split in ["train", "dev", "test"]
+        if not (split == "dev" and name == "scifact")
+    }
     dropped = {"train": [], "dev": []}
 
     def drop(a, b):
@@ -77,6 +74,62 @@ def load(name):
         "qrels": qrels,
         "dropped": {s: sorted(ids) for s, ids in dropped.items()},
     }
+
+
+def load_external(name, qrels=True):
+    """Load a held-out BEIR dataset of the external validation.
+
+    Corpus and queries of one EXTERNAL dataset in the format of load(),
+    and qrels {"test": {qid: {doc_id: grade}}} only when qrels is True.
+    freeze-external loads with qrels=False and keeps the questions of
+    the test split through test_qids, which reads the query ids of the
+    qrels file and none of its grades.
+    """
+    hub, rev = f"mteb/{name}", EXTERNAL[name]
+    doc_ids, docs, queries = _corpus_queries(hub, rev)
+    return {
+        "doc_ids": doc_ids,
+        "docs": docs,
+        "queries": queries,
+        "qrels": {"test": _qrels(hub, rev, "test")} if qrels else None,
+    }
+
+
+def test_qids(name):
+    """Return the sorted query ids of an EXTERNAL dataset's test split.
+
+    Only the query-id column of the qrels file is read, so the
+    relevance grades stay unseen.
+    """
+    rows = load_dataset(
+        f"mteb/{name}", "default", split="test", revision=EXTERNAL[name]
+    )
+    return sorted({str(q) for q in rows["query-id"]})
+
+
+def _corpus_queries(hub, rev):
+    """Return doc ids, document texts and {qid: text} of a hub repo.
+
+    Document text is title + " " + text, stripped, as BEIR builds it.
+    """
+    corpus = load_dataset(hub, "corpus", split="corpus", revision=rev)
+    doc_ids = list(corpus["_id"])
+    docs = [
+        f"{t} {x}".strip() for t, x in zip(corpus["title"], corpus["text"])
+    ]
+    q = load_dataset(hub, "queries", split="queries", revision=rev)
+    return doc_ids, docs, dict(zip(q["_id"], q["text"]))
+
+
+def _qrels(hub, rev, split):
+    """Return {qid: {doc_id: grade}} of one qrels split of a hub repo."""
+    rows = load_dataset(hub, "default", split=split, revision=rev)
+    out = {}
+    for qid, did, score in zip(
+        rows["query-id"], rows["corpus-id"], rows["score"]
+    ):
+        out.setdefault(str(qid), {})[str(did)] = int(score)
+    return out
 
 
 def dev_halves(name, qids):
