@@ -41,7 +41,7 @@ Conventions:
 | — | Teacher at query time: re-rank, fusion, cascade | `RR_RULE`: report ≥ +0.5, p < 0.05, LOO CI > 0 | **passed**: `fuse_gte` +5.18 report, +3.32 LOO, candidate for the test | `runs/rerank_dev.json` (`d5f111b`), section 5.16 |
 | L1 | Pseudo-label quality of the teachers vs train qrels | none (descriptive) | done: ensemble 54.5 vs first stage 52.0 train nDCG@10, oracle 75.6 | `runs/label_quality.json` (`2b1c279`), section 5.17 |
 | L3 | Label-efficiency curve: supervised both towers with 1%, 10%, 100% of the train qrels (reference, breaks the label-free premise) | none (reference curve) | done: no fraction beats the untrained base on `report`; 100% gives dense −0.76, hybrid +1.14 (p 0.15), hybrid + fuse_gte −0.25 | `runs/label_curve.json` (`5602e9d`), section 5.18 |
-| L2 | GPL: synthetic questions labelled by both teachers, both towers with MarginMSE | fixed before results (5.18): GPL + fuse_gte vs base + fuse_gte, report ≥ +0.5, p < 0.05 | data done (37,951 questions); training running on Kaggle | `runs/gpl_data.json` (`5602e9d`), section 5.18 |
+| L2 | GPL: synthetic questions labelled by both teachers, both towers with MarginMSE | fixed before results (5.18): GPL + fuse_gte vs base + fuse_gte, report ≥ +0.5, p < 0.05 | **failed**: GPL + fuse_gte −0.86 (p 0.052), GPL hybrid −0.81, dense −0.98; candidate stays base + fuse_gte | `runs/gpl_data.json` (`5602e9d`), `runs/gpl_train.json` (`ca21c9a`), section 5.18 |
 | 5-7 | Reassignment, growth, final test | see plan | 5 and 6 dropped; final test after pre-registration | the plan |
 | ext. 3 | Output-vector adapter for closed API embeddings | none | done (Q-REACT-style low-rank / MLP map): 0.00 vs base | `runs/output_adapter.json`, section 5.13 |
 
@@ -72,7 +72,7 @@ Language: English first. Evaluation: BEIR nDCG@10 on NFCorpus, SciFact and FiQA-
 | # | Claim | Current support |
 |---|---|---|
 | C1a | A query-only LoRA distilled from a cross-encoder on an unlabelled question log (this recipe) improves a 33M dense retriever without re-indexing. | **Not supported.** On the full dev it looked like +0.46 (gte) / +0.49 (ensemble) (`runs/lora_k1_*.json`), but on the `report` half it is +0.06 / −0.04 (`runs/lora_3b_*.json`, section 5.7). |
-| C1b | The negative is specific to the label source, the encoder size, the frozen document tower or the loss shape. | **Not supported** (section 5.13). Supervised query LoRA (train qrels) −0.28 macro on `report` (`runs/lora_supervised.json`); the same label-free LoRA on bge-base (110M) −0.94 vs bge-base itself (`runs/lora_k1_base.json`); both towers fine-tuned with train qrels and re-indexing −1.71, one seed (`runs/both_towers.json`); an output-space map 0.00 (`runs/output_adapter.json`). No learner beats its base on `report`. |
+| C1b | The negative is specific to the label source, the encoder size, the frozen document tower or the loss shape. | **Not supported** (section 5.13). Supervised query LoRA (train qrels) −0.28 macro on `report` (`runs/lora_supervised.json`); the same label-free LoRA on bge-base (110M) −0.94 vs bge-base itself (`runs/lora_k1_base.json`); both towers fine-tuned with train qrels and re-indexing −1.71, one seed (`runs/both_towers.json`); an output-space map 0.00 (`runs/output_adapter.json`); GPL synthetic questions, both towers −0.98 dense (`runs/gpl_train.json`); both towers with 100% of the train qrels, two seeds, −0.76 dense / +1.14 hybrid (p 0.15) (`runs/label_curve.json`). No learner beats its base on `report` (section 5.18). |
 | C2 | A mixture of query-side experts discovered from the questions beats a single generalist adapter. | **Not supported** (phase 4, section 5.8): neither memory experts nor LoRA experts beat a single pooled memory. |
 | C3 | New experts can be added for new question types without hurting old ones. | **Not tested** (phase 6). |
 | C4 | Tier 1: beat every published model of the same size and the best hybrid of the base model. Tier 2: beat models 4-10x larger. Tier 3 (NV-Embed-v2, supervised): recorded, not promised. | **Not tested** (test split reserved for phase 7). Note: on the phase 1 harness check, the base hybrid alone is already at or above the tier 1 single-model numbers (section 5.1), so tier 1 must be read as "beat the base hybrid". |
@@ -1160,6 +1160,30 @@ below 100%.
 - Secondary: GPL hybrid against base hybrid, same thresholds: reported as a first-stage result
   without the teacher at query time; it does not change the candidate by itself.
 - `report`→`select` counts only if `same_pick_both_ways` is true.
+
+**L2 training** (`runs/gpl_train.json`, run at `2b1c279`, clean; committed in `ca21c9a`; 2.21 h T4
+session). bge-small both towers, MarginMSE on the ensemble margins of the 37,951 GPL questions (no
+pair dropped; gte–granite margin Pearson 0.80), grid lr {1e-5, …} × half epochs at seed 0, then
+seeds 1 and 2 at the pick (lr 1e-5, 1 epoch). The dev pairs of the GPL top-50 missing from the cache
+(11,855) were scored by gte in the run and merged into the cache. Seed mean, `select`→`report`, macro
+nDCG@10 delta (paired sign-flip p):
+
+| Arm | Delta vs the same arm on the base | N / S / F |
+|---|---|---|
+| Dense | −0.98 (0.18) | +1.67 / −1.68 / −2.93 |
+| Hybrid (secondary rule) | −0.81 (0.15) | +0.55 / +0.81 / −3.80 (p 0.0002) |
+| **Hybrid + fuse_gte (primary rule)** | **−0.86 (0.052)** | +0.15 / −0.87 / −1.86 (p 0.0014) |
+
+Seed std of the dense `report` macro 0.09. `same_pick_both_ways` is false, so `report`→`select`
+does not count (dense −0.45, hybrid −0.75, fuse +1.23 p 0.12). Against the base hybrid without the
+teacher, GPL + fuse_gte is +4.35 (p 0.0001), all of it from the fusion.
+
+Rule outcome: both the primary and the secondary rule fail. The candidate for the pre-registration
+stays base hybrid + fuse_gte (5.16). GPL hurts FiQA most, the dataset where only 4,000 of 57,638
+documents generated questions (a cut, `settings.cuts`), and helps NFCorpus dense only. With L1
+(teachers barely better than the first stage outside FiQA) and L3 (labels do not help either), the
+reading is that the 33M encoder gains nothing reliable from any training signal tried here, label-free
+or labelled; the gain available is the teacher at query time.
 
 ---
 
