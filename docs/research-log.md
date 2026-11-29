@@ -282,7 +282,7 @@ Each entry: date (from commit or approval), decision, alternatives, evidence, co
     estimated to label train, and not better than the 150M teachers on the two dev sets measured
     (33.12 / 75.55; FiQA not measured).
   - gte alone: passes the gate (+1.59 SciFact, +6.32 FiQA; -0.06 NFCorpus vs the best base hybrid).
-  - granite alone: passes (+0.31 NFCorpus, +3.23 SciFact, +2.62 FiQA).
+  - granite alone: passes (+0.32 NFCorpus, +3.23 SciFact, +2.62 FiQA).
   - ensemble: the only non-mix row >= 1 point above the best base hybrid on all three
     (+1.38 / +2.99 / +6.41).
 - **Evidence:** `runs/teacher_dev.json` (run `30dd330`, committed `b804e9e`); table 5.2.
@@ -836,14 +836,14 @@ and the reverse; macro-weighted sign-flip p as `MOE_GATE`.
   82.10 at 200 (as 7.14, now from the command); recall 22.69 / 99.15 / 71.57 at 100.
 - **Rocchio and CSLS** (`runs/query_baselines.json`; replaces 6.3's scratch grids). Rocchio:
   report macro +0.19 (p = 0.12), reverse −0.32. CSLS: report macro −0.22 (p = 0.69), reverse +0.75
-  (p = 0.094). Neither separates from noise; kept as baselines.
+  (p = 0.093). Neither separates from noise; kept as baselines.
 - **Twostage scaled** (`runs/twostage_scaled_{ensemble,gte}.json`, node A5). λ = 0.25 picked in both
   directions for both teachers; report macro −0.04 (ensemble, p = 0.90) and −0.10 (gte). λ = 1
   reproduces the 3b twostage report macro exactly. Shrinking the twostage adapter does not turn it
   into a gain: the twostage negative is closed; no retraining with a shrunk target.
 - **CPU timing** (`runs/cpu_timing.json`): prepare 26 / 13 / 76 s; fit_free on the 8,789 train
-  questions 12.5 s; one phase 3 training epoch 168 s; encoding documents 24.9 docs/s (bge-small),
-  8.4 docs/s (bge-base), i.e. 0.74 h and 2.21 h for the 66,454 documents.
+  questions 12.6 s; one phase 3 training epoch 168 s; encoding documents 25.0 docs/s (bge-small),
+  8.15 docs/s (bge-base), i.e. 0.74 h and 2.26 h for the 66,454 documents.
 
 ### 5.11 Block A1 + A4: the memory in the hybrid, leave-one-out, strata, smoothness (CPU)
 
@@ -926,9 +926,9 @@ references, not candidate methods.
 | A7 supervised query LoRA, bge-small (oracle targets from train qrels) | yes, train qrels | CPU, 1.09 h | 3 | −0.42 / −0.51 / +0.08 | **−0.28 (0.73)** | −0.17 (0.83) | yes | `runs/lora_supervised.json` (`693f52e`, results `4d962d4`) |
 | B1 label-free LoRA on bge-base-en-v1.5 (110M) vs bge-base | no | Kaggle T4, 0.69 h | 3 | +0.09 / −2.93 / +0.02 | **−0.94 (0.14)** | −0.42 (0.55) | yes | `runs/lora_k1_base.json` (`6ca27cb`) |
 | B3 both towers, full fine-tune, supervised, re-indexed | yes, train qrels and re-indexing | Kaggle T4, 1.68 h | **1** | +1.76 / −3.98 / −2.93 | **−1.71 (0.12)** | not valid (picks differ) | no | `runs/both_towers.json` (`693f52e`, results `4d962d4`) |
-| Output-space map q' = norm(q + f(q)), low-rank r 16 / 64 or MLP (Q-REACT-style) | no | CPU, 0.13 h | 3 | +0.23 / −0.04 / −0.19 | **0.00 (1.00)** | not valid (picks differ) | no | `runs/output_adapter.json` |
+| Output-space map q' = norm(q + f(q)), low-rank r 16 / 64 or MLP (Q-REACT-style) | no | CPU, 0.15 h | 3 | +0.23 / −0.04 / −0.19 | **0.00 (1.00)** | not valid (picks differ) | no | `runs/output_adapter.json` |
 | Output map with balanced dataset sampling, vs proportional | no | CPU, 0.08 h | 3 | −0.28 / +0.35 / −0.25 | **−0.06 (0.80)** | — | — (no grid) | `runs/output_adapter_balanced.json` |
-| Phase 3 LoRA, backbone dropout off vs on | no | CPU, 1.33 h | 3 | −1.16 / −0.12 / +0.39 | **−0.30 (0.47)** | — | — (no grid) | `runs/k1_dropout.json` |
+| Phase 3 LoRA, backbone dropout off vs on | no | CPU, 1.79 h | 3 | −1.16 / −0.12 / +0.39 | **−0.30 (0.47)** | — | — (no grid) | `runs/k1_dropout.json` |
 
 Details per row:
 
@@ -980,7 +980,7 @@ the same family.
 ### 5.14 Memory variants
 
 First run at `5cb0c77` with uncommitted changes; rerun clean at `3516983` with the same numbers,
-result `runs/memory_variants.json` (commit `d5f111b`, CPU, 0.45 h). Rule written in `settings.rule` before any result: one variant is picked on
+result `runs/memory_variants.json` (commit `d5f111b`, CPU, 0.47 h). Rule written in `settings.rule` before any result: one variant is picked on
 `select` by hybrid macro at `select` alphas; path M reopens only if its `report` hybrid gain is
 ≥ +0.2 macro AND its LOO hybrid CI is above 0.
 
@@ -1071,7 +1071,9 @@ Decision (`decision`): `fuse_gte` passes all three conditions; **`candidate_for_
 Readings:
 
 - Fusing the teacher with the first stage beats pure re-ranking in LOO for every teacher (gte +3.32
-  vs +1.55): pure re-ranking loses on NFCorpus and SciFact in LOO, fusion never does.
+  vs +1.55): in LOO, re-ranking with gte loses on NFCorpus and SciFact and with granite on
+  NFCorpus (gte −0.86 / −0.38 / +5.89, granite −0.32 / +1.00 / +1.71, ensemble +0.26 / +1.67 /
+  +5.90); fusion never loses.
 - The memory adds nothing once the teacher is in the loop (fuse gte + memory +3.04 vs +3.32 LOO).
 - Cascade (teacher only on the least certain share f of the questions, label-free signals): with
   the first-stage top-1/top-2 margin, `fuse_gte` reaches 43 / 64 / 82% of its full gain at f 0.2 /
@@ -1116,8 +1118,8 @@ exactly on SciFact and FiQA and within 0.02–0.05 on NFCorpus (ties between dup
 
 Reading: as pseudo-labellers the teachers are only a little better than the first stage they
 re-order, and on NFCorpus gte is worse. Almost all of their edge is on FiQA. This fits two earlier
-results: pure re-ranking loses on NFCorpus and SciFact in LOO while fusion with the first stage does
-not (5.16), and students distilled from these teachers do not beat the base (5.13): the label
+results: in LOO, gte re-ranking loses on NFCorpus and SciFact (granite on NFCorpus) while fusion
+with the first stage does not (5.16), and students distilled from these teachers do not beat the base (5.13): the label
 signal they distil is weak outside FiQA. It also bounds what GPL-style training (L2) can learn from
 the same teachers.
 
@@ -1730,7 +1732,8 @@ dataset is used. N1 was decided (hybrid, D23).
 
 **Cost ledger to 2026-11-29:** paid calls 0. Kaggle T4 11.19 h used of 30 (`kaggle quota`), 18.81 h
 left, up to ~14 h planned for the blocks above. Local CPU about 9 h in total (the `seconds.total`
-recorded in the CPU run files sum to 3.78 h; the rest is reruns and earlier sections whose time
+recorded in the CPU run files of sections 5.10-5.17 sum to 4.85 h, 17,469 s; an earlier
+version of this line said 3.78 h, computed from wrong per-run times; the rest is reruns and earlier sections whose time
 each file no longer holds). About 20 agent sessions.
 
 

@@ -212,7 +212,7 @@ regra do híbrido não cobre.
 | Recurso | Usado | Restante | Observação |
 |---|---|---|---|
 | GPU do Kaggle (T4) | 18,95 h | 11,05 h de 30 h | renova em 05/12/2026 00:00 UTC (04/12, 21h em Brasília); conferido com `kaggle quota` em 29/11 depois do teste; dos ~14 h liberados para o D22, o bloco L usou 6,34 h e o B5 1,42 h |
-| CPU local (i7-11800H) | cerca de 9 h | — | os `seconds.total` gravados nos runs de CPU somam 3,78 h; o resto são rodadas refeitas e seções anteriores que o arquivo não guarda mais |
+| CPU local (i7-11800H) | cerca de 9 h | — | os `seconds.total` gravados nos runs de CPU (log 5.10 a 5.17) somam 4,85 h; o resto são rodadas refeitas e seções anteriores que o arquivo não guarda mais |
 | GPU local (GTX 1650) | — | até 1 GB de VRAM liberado pelo dono (D21) | |
 | Chamadas pagas (APIs, modelos) | 0 | — | tudo roda com modelos abertos |
 | Agentes | cerca de 20 | — | |

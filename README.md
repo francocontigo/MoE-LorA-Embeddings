@@ -13,7 +13,9 @@ híbrido (seção "Depois da fase 4"). O dono soltou as premissas (decisão D22)
 o professor na consulta e rotulagem sem rótulo humano. No teste pré-registrado (rodado uma vez),
 fundir as notas do reordenador gte com o híbrido ganhou +4,10 de nDCG@10 na média dos três datasets
 (p 0,0001; seção "Teste final"). Resumo e decisões em aberto:
-`docs/estado-e-decisao.md`; registro completo em inglês: `docs/research-log.md`.
+`docs/estado-e-decisao.md`; cada ganho e cada perda, com fonte e custo: `docs/results.pt.md`
+(inglês: `docs/results.md`); registro completo: `docs/research-log.pt.md` (inglês, versão de
+referência: `docs/research-log.md`).
 
 ## Limites de hardware
 
