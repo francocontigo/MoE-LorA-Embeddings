@@ -33,6 +33,8 @@ denso e some no híbrido. Por isso o dono soltou as premissas (D22, 29/11): o ar
 | A7, B1, B3, ext. 3 | Controles do negativo: LoRA supervisionado, bge-base, duas torres, mapa no espaço de saída, amostragem balanceada, dropout | nenhum bate o base | log 5.13 |
 | — | 54 variantes da memória (temperatura, PCA, portões) | regra mantém o caminho E | `runs/memory_variants.json` |
 | — | Diagnósticos da memória (deixar um dataset de fora, espaço dos vizinhos, acordo dos professores, estabilidade) | regra mantém o caminho E; a memória só funciona com perguntas do próprio dataset | `runs/memory_diagnostics.json`, log 5.15 |
+| L1 | Qualidade das notas dos professores contra os rótulos de treino | conjunto 54,5 contra 52,0 do primeiro estágio (nDCG@10 no treino); teto da lista 75,6; no NFCorpus o gte fica abaixo do primeiro estágio | `runs/label_quality.json`, log 5.17 |
+| L2, L3 | GPL (perguntas sintéticas) e curva de eficiência de rótulos | rodando no Kaggle | log 5.18 |
 | D22 | Professor na consulta: reordenar, fundir notas, cascata | **regra aprovada**: fusão com o gte +5,18 na `report` (p = 0,0001), +3,32 no LOO; candidato ao teste | `runs/rerank_dev.json`, log 5.16 |
 | 5 a 7 | Reatribuição, crescimento, teste final | 5 e 6 saíram; o teste vem depois do pré-registro | plano |
 

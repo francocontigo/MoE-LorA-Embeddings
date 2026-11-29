@@ -592,6 +592,7 @@ Resultados, diferença para o base na média dos três datasets, metade `report`
 | Diagnósticos da memória (melhor braço: vizinhos por fusão denso + TF-IDF) | híbrido +0,15; LOO +0,10 [-0,07; 0,26]; a regra mantém o caminho E. Memória só com os outros datasets: LOO denso +0,01 | `runs/memory_diagnostics.json` |
 | Professor na consulta: fundir notas do gte com o híbrido (escolhido pela regra) | +5,18 (p = 0,0001); LOO +3,32 [2,90; 3,75]; candidato ao teste | `runs/rerank_dev.json` |
 | Reordenar o top-50 com o conjunto gte + granite | +5,31 (p = 0,0001); LOO +2,61 [2,08; 3,14] | `runs/rerank_dev.json` |
+| L1: notas dos professores contra os rótulos de treino (nDCG@10, média) | primeiro estágio 52,0; gte 53,4; granite 52,6; conjunto 54,5; teto do top-50 75,6 | `runs/label_quality.json` |
 
 - A memória não é cache de quase duplicatas (65,4% do ganho LOO vem de vizinhos com cosseno
   ≥ 0,90, abaixo dos 70% da regra). O ganho no denso some no híbrido: o BM25 já cobre o que ela
@@ -620,6 +621,10 @@ uv run python run.py output-adapter [--balanced]       # mapa no espaço de saí
 uv run python run.py memory-variants                   # 54 variantes da memória e regra do caminho M -> runs/memory_variants.json
 uv run python run.py memory-diagnostics                # dataset de fora, espaço dos vizinhos, acordo dos professores -> runs/memory_diagnostics.json
 uv run python run.py rerank-dev                        # professor na consulta: reordenar, fundir notas, cascatas, latência -> runs/rerank_dev.json
+uv run python run.py label-quality                     # L1: notas dos professores contra os rótulos de treino (só avaliação) -> runs/label_quality.json
+uv run python run.py label-curve [--smoke]             # L3: duas torres supervisionadas com 1%, 10%, 100% dos rótulos (referência, Kaggle) -> runs/label_curve.json
+uv run python run.py gpl-data [--smoke]                # L2: perguntas sintéticas (doc2query) notadas pelos dois professores (Kaggle) -> runs/gpl_data.json
+uv run python run.py gpl-train [--smoke]               # L2: duas torres com MarginMSE nas perguntas sintéticas, + fusão com o gte (Kaggle) -> runs/gpl_train.json
 ```
 
 O `rerank-dev` usa o professor na consulta (permitido pelo D22). Regra fixada antes do resultado

@@ -39,7 +39,8 @@ Conventions:
 | — | Memory diagnostics (LODO, neighbour space, teacher agreement, stability) | same rule | **failed**: path E kept; the memory is in-domain | `runs/memory_diagnostics.json` (`d5f111b`), section 5.15 |
 | — | Premises dropped (D22) | rules fixed per run | see below | section 10.0 |
 | — | Teacher at query time: re-rank, fusion, cascade | `RR_RULE`: report ≥ +0.5, p < 0.05, LOO CI > 0 | **passed**: `fuse_gte` +5.18 report, +3.32 LOO, candidate for the test | `runs/rerank_dev.json` (`d5f111b`), section 5.16 |
-| L1–L3 | Labelling: pseudo-label quality, GPL, label-efficiency curve | rules fixed per run | in progress | section 10.0 |
+| L1 | Pseudo-label quality of the teachers vs train qrels | none (descriptive) | done: ensemble 54.5 vs first stage 52.0 train nDCG@10, oracle 75.6 | `runs/label_quality.json` (`2b1c279`), section 5.17 |
+| L2, L3 | GPL (synthetic questions), label-efficiency curve | rules fixed per run | running on Kaggle | section 5.18 |
 | 5-7 | Reassignment, growth, final test | see plan | 5 and 6 dropped; final test after pre-registration | the plan |
 | ext. 3 | Output-vector adapter for closed API embeddings | none | done (Q-REACT-style low-rank / MLP map): 0.00 vs base | `runs/output_adapter.json`, section 5.13 |
 
@@ -1075,6 +1076,45 @@ Caveats (from the review of this run):
   β is chosen on `select` here. LOO is the cleaner estimate (+3.32).
 - This breaks the original premise "no teacher at query time" (D22); it is the method under the new
   premises, not under the old ones.
+
+### 5.17 L1: quality of the teachers' pseudo-labels
+
+`run.py label-quality`, code and result at `0819f4f` (clean), `runs/label_quality.json` (commit
+`2b1c279`, CPU, 2.1 min). The teachers' orderings of the cached hybrid top-50 measured against the
+qrels; train qrels are read for evaluation only (the method never reads them). nDCG@10 with graded
+qrels over all relevant documents; the oracle is the best ordering of the same 50 candidates.
+
+| nDCG@10 | First stage | gte | granite | Ensemble | Oracle of the top-50 | Recall of the top-50 |
+|---|---|---|---|---|---|---|
+| Train NFCorpus | 36.0 | 35.1 | 35.6 | 36.3 | 60.4 | 27.2 |
+| Train SciFact | 77.9 | 77.3 | 78.6 | 79.3 | 95.5 | 95.5 |
+| Train FiQA | 42.1 | 47.9 | 43.8 | 48.0 | 71.0 | 66.9 |
+| **Train macro** | 52.0 | 53.4 | 52.6 | **54.5** | 75.6 | |
+| Dev macro | 50.2 | 53.1 | 52.5 | 54.1 | 75.8 | |
+
+Share of questions whose top-1 is relevant (train macro): first stage 51.9%, gte 53.9%, granite
+52.6%, ensemble 55.1%, oracle 87.7%. Kendall tau gte–granite median 0.43 / 0.47 / 0.48. Two FiQA
+train pairs are missing from the cache (of 275,000). The dev rows reproduce `runs/teacher_dev.json`
+exactly on SciFact and FiQA and within 0.02–0.05 on NFCorpus (ties between duplicate documents,
+`settings.teacher_dev_match`).
+
+Reading: as pseudo-labellers the teachers are only a little better than the first stage they
+re-order, and on NFCorpus gte is worse. Almost all of their edge is on FiQA. This fits two earlier
+results: pure re-ranking loses on NFCorpus and SciFact in LOO while fusion with the first stage does
+not (5.16), and students distilled from these teachers do not beat the base (5.13): the label
+signal they distil is weak outside FiQA. It also bounds what GPL-style training (L2) can learn from
+the same teachers.
+
+### 5.18 Block L on Kaggle (running)
+
+Launched 2026-11-29 at commit `2b1c279` (code reviewed, `d24a655`): `gpl-data` (L2, synthetic
+questions labelled by both teachers; estimate 2.35–2.5 h T4) and `label-curve` (L3, supervised
+both-towers reference at 1%, 10% and 100% of the train qrels; estimate 2.4–2.8 h, depends on an
+unmeasured fp16 speed-up). `gpl-train` follows once `gpl-data`'s files are merged into the cache
+dataset. Each command records its cuts against the full design in `settings.cuts` (3 h Kaggle run
+budget): GPL with 4,000 FiQA documents of 57,638, one epoch, two seeds, ensemble labels only;
+label-curve with at most 2 epochs, seeds 2/1/1, and the smaller fractions reusing the lr picked at
+p = 1. The full designs return by changing constants only, after the quota renews on 2026-12-05.
 
 ---
 
