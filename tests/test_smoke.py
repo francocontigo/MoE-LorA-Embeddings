@@ -458,3 +458,151 @@ def test_smoke_docs():
     assert _smoke_docs(idx, mask) == [3, 1, 2, 0]
     big = torch.arange(2 * SMOKE_DOCS).reshape(2, SMOKE_DOCS)
     assert _smoke_docs(big, torch.ones_like(big, dtype=torch.bool)) == list(range(SMOKE_DOCS))
+
+
+def test_output_adapter_starts_at_base():
+    from moe_lora.experts import OutputAdapter, batch_sim, distill_loss, fit_adapter
+
+    torch.manual_seed(0)
+    norm = lambda x: torch.nn.functional.normalize(x, dim=-1)
+    q = norm(torch.randn(7, 16))
+    for kind, r in [("lowrank", 4), ("mlp", None)]:
+        a = OutputAdapter(16, kind, r)
+        assert torch.equal(a.f(q), torch.zeros_like(q))  # f is exactly 0 at init
+        assert torch.equal(a(q), norm(q))  # so the adapter is the base, bit for bit
+    # one fit step moves it, and the loss is the distillation of fit_free
+    s = {"texts": ["t"] * 7, "docs_t": norm(torch.randn(30, 16)), "pool": torch.arange(30), "idx": torch.randint(30, (7, 4)),
+         "z": torch.randn(7, 4), "mask": torch.ones(7, 4, dtype=torch.bool)}
+    a = OutputAdapter(16, "lowrank", 4)
+    start = distill_loss(batch_sim(a(q), s["docs_t"], s["idx"]), s["z"], 1.0, 0.05, s["mask"]).item()
+    losses = [loss for _, loss in fit_adapter(a, {"x": s}, {"x": q}, lr=1e-2, tau=0.05, n_neg=0, epochs=30, chunk=4)]
+    assert len(losses) == 30 and not torch.equal(a(q), norm(q)) and losses[-1] < start
+
+
+def test_train_dropout_flag_sets_backbone_mode():
+    from moe_lora.experts import student, train
+
+    model = student(0)
+    drops = [m for n, m in model.named_modules() if isinstance(m, torch.nn.Dropout) and m.p > 0 and "lora" not in n]
+    assert drops  # bge-small has active dropout in its frozen backbone
+    seen = []
+    drops[0].register_forward_pre_hook(lambda m, _: seen.append(m.training))
+    norm = lambda x: torch.nn.functional.normalize(x, dim=-1)
+    s = {"texts": ["a question", "another one"], "docs_t": norm(torch.randn(10, 384)), "pool": torch.arange(10),
+         "idx": torch.tensor([[0, 1, 2], [3, 4, 5]]), "z": torch.randn(2, 3), "mask": torch.ones(2, 3, dtype=torch.bool)}
+    for flag in [True, False]:
+        seen.clear()
+        list(train(model, {"x": s}, lr=1e-4, tau=0.05, n_neg=0, epochs=1, dropout=flag))
+        assert seen == [flag] and all(m.training == flag for m in drops)
+
+
+def test_memory_variants_pca_and_gate():
+    from moe_lora.experts import gate, memory, pca_residuals
+
+    torch.manual_seed(0)
+    norm = lambda x: torch.nn.functional.normalize(x, dim=-1)
+    res = torch.randn(40, 8)
+    assert torch.allclose(pca_residuals(res, 8), res, atol=1e-5)  # p = full: the residuals back
+    assert torch.linalg.matrix_rank(pca_residuals(res, 2) - res.mean(0)) == 2
+    keys, e = norm(torch.randn(40, 8)), norm(torch.randn(5, 8))
+    s1 = (e @ keys.T).max(1).values
+    for soft in [False, True]:
+        lam = gate(s1, 0.5, theta=float(s1.max()) + 0.01, soft=soft)  # theta above every similarity
+        assert lam.shape == (5, 1) and torch.equal(memory(e, e, keys, res, 4, lam), norm(e))
+    assert torch.equal(gate(torch.tensor([0.5, 0.9]), 0.5, 0.8), torch.tensor([[0.0], [0.5]]))
+    assert torch.allclose(gate(torch.tensor([0.9]), 0.5, 0.8, soft=True), torch.tensor([[0.25]]))
+    # uniform weights: the plain mean of the top-k residuals
+    _, i = (e @ keys.T).topk(4, dim=1)
+    assert torch.allclose(memory(e, e, keys, res, 4, 1.0, temp=None), norm(e + res[i].mean(1)))
+
+
+def test_adapter_batches_balanced():
+    from moe_lora.experts import adapter_batches
+
+    sets = {"a": {"texts": ["x"] * 2582}, "b": {"texts": ["x"] * 707}, "c": {"texts": ["x"] * 5500}}
+    torch.manual_seed(0)
+    prop = adapter_batches(sets, 512)
+    assert sorted(sum(len(b) for n, b in prop if n == x) for x in sets) == [707, 2582, 5500]
+    bal = adapter_batches(sets, 512, balanced=True)
+    counts = {x: sum(n == x for n, _ in bal) for x in sets}
+    assert counts == {"a": 6, "b": 6, "c": 6} and all(len(b) == 512 for _, b in bal)
+    assert len(set(torch.cat([b for n, b in bal if n == "c"]).tolist())) == 6 * 512  # the big one: no repeats
+    assert len(set(torch.cat([b for n, b in bal if n == "b"]).tolist())) == 707  # the small one: every question, repeated
+
+
+def test_memory_diagnostics_helpers():
+    from moe_lora.experts import memory
+    from moe_lora.teacher import znorm
+    from run import loo_mask, md_neighbours, memory_at, subset_mask, zrows
+
+    torch.manual_seed(0)
+    norm = lambda x: torch.nn.functional.normalize(x, dim=-1)
+    keys, res = norm(torch.randn(30, 8)), torch.randn(30, 8)
+    q = keys[5:15]
+    rows = torch.arange(5, 15)
+    # LODO: all three datasets (an all-True column mask) is the standard memory exactly; one source = that log alone
+    assert torch.equal(memory(q, q, keys, res, 4, 0.25, mask=torch.ones(30, dtype=torch.bool)[None]), memory(q, q, keys, res, 4, 0.25))
+    src = torch.arange(30) >= 12
+    assert torch.allclose(memory(q, q, keys, res, 4, 0.25, mask=src[None]), memory(q, q, keys[12:], res[12:], 4, 0.25), atol=1e-6)
+    # given neighbours = the dense top-k: the same as memory (also with all-one weight multipliers, and under LOO)
+    mask = loo_mask(rows, 30)
+    i = md_neighbours(q @ keys.T, None, "dense", 4, rows)
+    ref = memory(q, q, keys, res, 4, 0.25, mask=mask)
+    assert torch.allclose(memory_at(q, q, keys, res, i, 0.25), ref, atol=1e-6)
+    assert torch.allclose(memory_at(q, q, keys, res, i, 0.25, wmul=torch.ones(30)), ref, atol=1e-6)
+    assert torch.equal(memory_at(q, q, keys, res, i, 0.25, wmul=torch.zeros(30)), norm(q))  # all weights zero: no shift
+    # tf-idf and fused neighbours never return the query's own row in LOO; fused with equal rankings = that ranking
+    tf = torch.rand(10, 30)
+    tf[torch.arange(10), rows] = 2.0  # own row the most similar
+    for space in ["tfidf", "fused"]:
+        idx = md_neighbours(q @ keys.T, tf, space, 6, rows)
+        assert not (idx == rows[:, None]).any() and idx.shape == (10, 6)
+    assert torch.equal(md_neighbours(tf, tf, "fused", 6, rows), md_neighbours(tf, tf, "tfidf", 6, rows))
+    # rankings that differ: dense 0,1,2,3 and tf-idf 1,2,3,0 (own row 4 excluded) fuse by RRF to 1,0,...
+    d1, t1 = torch.tensor([[0.9, 0.8, 0.7, 0.6, 1.0]]), torch.tensor([[0.1, 0.9, 0.8, 0.7, 1.0]])
+    assert md_neighbours(d1, t1, "fused", 4, torch.tensor([4]))[0, :2].tolist() == [1, 0]
+    # per-query lambda: rows with 0 stay at base, rows with 0.25 match the scalar memory
+    lam = torch.tensor([0.0] * 5 + [0.25] * 5)[:, None]  # queries x 1, as gate() returns
+    mixed = memory(q, q, keys, res, 4, lam, mask=mask)
+    assert torch.allclose(mixed[:5], norm(q)[:5], atol=1e-6) and torch.allclose(mixed[5:], ref[5:], atol=1e-6)
+    # zrows = teacher.znorm on the masked entries; subset_mask keeps round(0.8 n)
+    x = torch.randn(3, 6, dtype=torch.float64)
+    m = torch.tensor([[True] * 6, [True] * 4 + [False] * 2, [True] * 3 + [False] * 3])
+    x[2, :3] = 1.5  # constant row -> 0
+    z = zrows(x, m)
+    for r in range(3):
+        n = int(m[r].sum())
+        want = list(znorm({"q": {d: float(x[r, d]) for d in range(n)}})["q"].values())
+        assert torch.allclose(z[r, :n], torch.tensor(want, dtype=torch.float64)) and (z[r, n:] == 0).all()
+    big = torch.tensor([[True] * 50, [True] * 45 + [False] * 5])
+    s = subset_mask(big, 0.8, 0)
+    assert s.sum(1).tolist() == [40, 36] and not (s & ~big).any() and torch.equal(s, subset_mask(big, 0.8, 0))
+
+
+def test_rerank_fuse_and_cascade():
+    import numpy as np
+
+    from run import cascade, fuse_order, uncertainty
+
+    rng = np.random.default_rng(0)
+    fs = -np.sort(-rng.random((4, 12)), axis=1)  # rows descending, as first_stage_top returns them
+    t = rng.normal(size=(4, 12))
+    ident = np.broadcast_to(np.arange(12), fs.shape)
+    assert (fuse_order(fs, t, 0.0) == ident).all()  # beta 0 reproduces the first stage
+    assert (fuse_order(fs, t, 1.0)[:, 0] == t.argmax(1)).all()  # beta 1 is the teacher order
+    tie = np.zeros_like(t)
+    tie[:, 5] = 1.0
+    assert (fuse_order(fs, tie, 1.0) == [5, *range(5), *range(6, 12)]).all()  # teacher ties fall back to first-stage order
+    t[:, 2] = np.nan  # uncached: out of the reranking, after it in first-stage order
+    o = fuse_order(fs, t, 0.0)
+    assert (o == [*(j for j in range(12) if j != 2), 2]).all() and (fuse_order(fs, t, 1.0)[:, -1] == 2).all()
+    # beta 0.5 by hand: z over the 3 cached columns only (fs 3,2,1 -> 1.22,0,-1.22; t 0,0.1,10 -> -0.72,-0.70,1.41),
+    # fused 0.25,-0.35,0.09 -> order 0,2,1, uncached 3 last; raw-score fusion or z over all 4 columns give 2,0,1
+    assert fuse_order(np.array([[3.0, 2.0, 1.0, 0.5]]), np.array([[0.0, 0.1, 10.0, np.nan]]), 0.5)[0].tolist() == [0, 2, 1, 3]
+    first, fused, u = rng.random(9), rng.random(9), rng.random(9)
+    assert (cascade(first, fused, u, 0.0) == first).all() and (cascade(first, fused, u, 1.0) == fused).all()
+    half = cascade(first, fused, u, 0.3)  # round(2.7) = 3 most uncertain take the fusion
+    top = np.argsort(-u)[:3]
+    assert (half[top] == fused[top]).all() and np.delete(half, top).tolist() == np.delete(first, top).tolist()
+    s = uncertainty(fs)
+    assert np.allclose(s["margin"], fs[:, 9] - fs[:, 0]) and (s["entropy"] > 0).all() and (s["entropy"] <= np.log(12) + 1e-9).all()

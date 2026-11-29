@@ -293,6 +293,57 @@ def fit_free(q0, s, lr=3e-3, steps=60, tau=0.05, n_neg=256, seed=0, chunk=512, a
     return res if at is None else (*res, {a: np.concatenate(v) for a, v in snaps.items()})
 
 
+class OutputAdapter(torch.nn.Module):
+    """Learned map on the frozen output query embedding (D20, Q-REACT style): q' = normalize(q + f(q)).
+    kind "lowrank": f(q) = U V^T q of rank r, U zero; "mlp": f(q) = W2 GELU(W1 q), hidden = dim, W2
+    zero. No biases. f is exactly 0 at init, so the adapter starts at normalize(q) = base."""
+
+    def __init__(self, dim, kind, r=None):
+        super().__init__()
+        L = lambda i, o: torch.nn.Linear(i, o, bias=False)
+        self.f = torch.nn.Sequential(L(dim, r), L(r, dim)) if kind == "lowrank" else torch.nn.Sequential(L(dim, dim), torch.nn.GELU(), L(dim, dim))
+        torch.nn.init.zeros_(self.f[-1].weight)
+
+    def forward(self, q):
+        return F.normalize(q + self.f(q), dim=-1)
+
+
+def adapter_batches(sets, chunk, balanced=False):
+    """One epoch of fit_adapter's (name, question indices) chunks, in shuffled order. Default
+    (proportional): every question of every dataset once. balanced: the same number of full chunks
+    per dataset, round(total proportional chunks / datasets), cut from reshuffled passes over the
+    dataset's questions, so a small dataset repeats questions and a large one leaves some out."""
+    if balanced:
+        m = round(sum(math.ceil(len(s["texts"]) / chunk) for s in sets.values()) / len(sets))
+        passes = lambda n: torch.cat([torch.randperm(n) for _ in range(math.ceil(m * chunk / n))])[:m * chunk]
+        batches = [(name, b) for name, s in sets.items() for b in passes(len(s["texts"])).split(chunk)]
+    else:
+        batches = [(name, b) for name, s in sets.items() for b in torch.randperm(len(s["texts"])).split(chunk)]
+    random.shuffle(batches)
+    return batches
+
+
+def fit_adapter(adapter, sets, q0, lr, tau, n_neg, epochs, chunk=512, balanced=False):
+    """fit_free's loss and batching with shared parameters: Adam on the adapter over chunks of
+    chunk training questions of one dataset (q0 {name: base embeddings, rows in the order of
+    s["texts"]}), n_neg random negatives from s["pool"] per step shared by the chunk, teacher z,
+    T, padding masked. Every epoch reshuffles the questions and the chunk order (adapter_batches;
+    balanced: equal chunks per dataset). Yields (epoch, mean loss). Seed python and torch first."""
+    opt = torch.optim.Adam(adapter.parameters(), lr=lr)
+    for epoch in range(1, epochs + 1):
+        batches = adapter_batches(sets, chunk, balanced)
+        total = 0.0
+        for name, b in batches:
+            s, b = sets[name], b.to(DEVICE)
+            neg = s["pool"][torch.randint(len(s["pool"]), (n_neg,), device=DEVICE)] if n_neg else None
+            loss = distill_loss(batch_sim(adapter(q0[name][b]), s["docs_t"], s["idx"][b], neg), s["z"][b], T, tau, s["mask"][b])
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+            total += loss.item()
+        yield epoch, total / len(batches)
+
+
 def rocchio(q, docs, k, a):
     """Vector pseudo-relevance feedback (Rocchio, Li et al. 2108.11044): a * q + (1 - a) * mean of
     the top-k document embeddings of q by dot product, re-normalized. numpy, rows are queries."""
@@ -313,13 +364,29 @@ def memory(e, q, keys, res, k, lam, temp=0.05, mask=None):
     softmax(sim / temp), and the query embedding e of the system moves by lam times the weighted
     mean of their residuals res, then is re-normalized. Torch tensors, rows are questions.
     mask (bool, broadcastable to queries x keys): False keys are never neighbours (weight 0 when
-    a query has fewer than k allowed keys; it needs at least one)."""
+    a query has fewer than k allowed keys; it needs at least one). temp None: uniform weights
+    (mean of the top-k residuals). lam may be a per-query tensor (queries x 1, see gate)."""
     sim = q @ keys.T
     if mask is not None:
         sim = sim.masked_fill(~mask, float("-inf"))
     top, i = sim.topk(k, dim=1)
-    w = torch.softmax(top / temp, -1)
+    w = torch.softmax(top / temp, -1) if temp is not None else torch.full_like(top, 1 / k)
     return F.normalize(e + lam * torch.einsum("nk,nkd->nd", w, res[i]), dim=-1)
+
+
+def pca_residuals(res, p):
+    """res (rows) projected onto its top-p principal components, centred with the mean kept:
+    mean + (res - mean) V_p V_p^T. p = the dimension gives res back (up to float error)."""
+    mu = res.mean(0)
+    v = torch.linalg.svd(res - mu, full_matrices=False).Vh[:p]
+    return mu + (res - mu) @ v.T @ v
+
+
+def gate(s, lam, theta, soft=False):
+    """Per-query lambda (queries x 1) for memory(): lam where s >= theta, else 0; soft: lam *
+    clip((s - theta) / (1 - theta), 0, 1). s: one score per query (e.g. nearest-key cosine)."""
+    g = ((s - theta) / (1 - theta)).clamp(0, 1) if soft else (s >= theta).to(s.dtype)
+    return lam * g[:, None]
 
 
 def route(q, centroids, threshold=None):
