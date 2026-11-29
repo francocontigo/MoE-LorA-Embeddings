@@ -530,6 +530,32 @@ Encontrado e corrigido:
 - **Ordem mantida:** freeze-test commitado (`3136d06`), pré-registro tornado vinculante
   (`1cafdd0`), depois a leitura única dos rótulos do teste (`cf1947d`).
 
+### D24. Estilo do código e documentação (2026-11-29, pedido do dono)
+- **Decisão:** todo o código Python segue a PEP 8, conferida pelo ruff (`[tool.ruff]` no
+  `pyproject.toml`: linha de 79, regras E, W, N, D com a convenção pep257 de docstrings). Todo
+  módulo, classe, função, método e função interna tem docstring, e o código não tem comentários:
+  os 504 comentários que guardavam motivos, ressalvas e atalhos deliberados foram para as
+  docstrings. A única exceção à PEP 8 mantida são imports dentro de funções (carga tardia do torch
+  e dos modelos). Commit `f409349`.
+- **Comportamento igual:** as únicas edições fora de docstrings são 91 lambdas atribuídas que
+  viraram `def`, variáveis locais e parâmetros posicionais em maiúsculas renomeados para
+  minúsculas, e `torch.nn.functional` importado como `functional`. Conferido de três formas:
+  comparação da AST com o commit anterior (sem docstrings; igual depois de desfazer os nomes e as
+  lambdas, sem colisão de nomes); `pytest` (43 passam, os 2 testes de GPU falham em CPU de
+  propósito, como antes); e rodadas de novo em CPU de `label-quality`, `query-baselines`,
+  `rerank-dev`, `freeze-test --smoke` e `final-test --smoke`, cujas saídas numéricas são iguais às
+  commitadas (diferença máxima 0,0, ignorando campos de tempo e de procedência). Todo
+  `runs/*.json` e seu commit continuam válidos.
+- **Documentação:** `docs/results.md` (cada ganho e cada perda, com fonte e custo) e as versões em
+  português `docs/results.pt.md` e `docs/research-log.pt.md` (o log em inglês continua sendo a
+  referência). Um revisor rastreou cerca de 415 números do documento de resultados até os arquivos
+  das rodadas e corrigiu quatro pontos deste log (`cebf092`): tempos de CPU em 5.13 e 5.14,
+  velocidade de codificação em 5.10, o delta do granite no NFCorpus em 5.2, e a frase sobre
+  reordenar no LOO em 5.16 e 5.17.
+- **Custo:** 6 agentes (implementador e revisor do código; tradutor; redator e revisor do
+  documento de resultados), cerca de 1 h de CPU local para as rodadas de conferência, 0 h de
+  Kaggle, 0 chamadas pagas.
+
 ---
 
 ## 5. Resultados até agora
@@ -1727,6 +1753,8 @@ ainda não existe.
   `runs/baselines.json` `revisions`.
 - Hardware: GTX 1650 4 GB local, i7-11800H, 31,8 GB de RAM (o plano); T4 do Kaggle para a
   rotulagem e a fase 3. Limites como na seção 2.1 nos dois.
+- Estilo do código: PEP 8 conferida com `uvx ruff check .` e `uvx ruff format --check .`
+  (configuração no `pyproject.toml`); docstrings em tudo, sem comentários (D24).
 
 ### 9.3 Procedimento no Kaggle (`kaggle_run.py`)
 

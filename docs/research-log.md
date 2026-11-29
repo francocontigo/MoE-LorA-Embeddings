@@ -503,6 +503,29 @@ Found and fixed:
 - **Order kept:** freeze-test committed (`3136d06`), preregistration made binding (`1cafdd0`),
   then the single read of the test qrels (`cf1947d`).
 
+### D24. Code style and documentation (2026-11-29, owner request)
+- **Decision:** all Python code follows PEP 8, checked by ruff (`[tool.ruff]` in `pyproject.toml`:
+  line length 79, rules E, W, N, D with the pep257 docstring convention). Every module, class,
+  function, method and closure has a docstring, and the code has no comments: the 504 comments
+  that held reasons, caveats and deliberate shortcuts moved into the docstrings. The one PEP 8
+  exception kept is imports inside functions (lazy loading of torch and the models). Commit
+  `f409349`.
+- **Behaviour unchanged:** the only non-docstring edits are 91 lambda assignments turned into
+  `def`, uppercase locals and positional parameters renamed to lowercase, and
+  `torch.nn.functional` imported as `functional`. Checked three ways: an AST comparison against the
+  previous commit (docstrings stripped; equal once the renames and lambda conversions are undone,
+  with no name collision); `pytest` (43 passed, the 2 GPU tests fail on CPU by design, as before);
+  and CPU reruns of `label-quality`, `query-baselines`, `rerank-dev`, `freeze-test --smoke` and
+  `final-test --smoke`, whose numeric outputs equal the committed ones (max abs diff 0.0, timing
+  and provenance fields ignored). Every `runs/*.json` and its commit stay valid.
+- **Documentation:** `docs/results.md` (each gain and loss with source and cost) and Portuguese
+  versions `docs/results.pt.md` and `docs/research-log.pt.md` (this log stays the reference). A
+  reviewer traced about 415 numbers of the results document to the run files and corrected four
+  values in this log (`cebf092`): CPU times in 5.13 and 5.14, encoding speed in 5.10, the granite
+  NFCorpus delta in 5.2, and the LOO re-ranking wording in 5.16 and 5.17.
+- **Cost:** 6 agents (implementer and reviewer for the code; translator; writer and reviewer for
+  the results document), about 1 h of local CPU for the reruns, 0 Kaggle hours, 0 paid calls.
+
 ---
 
 ## 5. Results so far
@@ -1638,6 +1661,8 @@ uv run python run.py rerank-dev                        # 10.0 -> runs/rerank_dev
   `runs/baselines.json` `revisions`.
 - Hardware: local GTX 1650 4 GB, i7-11800H, 31.8 GB RAM (the plan); Kaggle T4 for labelling and
   phase 3. Caps as in section 2.1 on both.
+- Code style: PEP 8 checked with `uvx ruff check .` and `uvx ruff format --check .` (config in
+  `pyproject.toml`); docstrings everywhere, no comments (D24).
 
 ### 9.3 Kaggle procedure (`kaggle_run.py`)
 
