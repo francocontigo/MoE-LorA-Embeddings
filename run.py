@@ -11028,6 +11028,264 @@ def final_test(smoke=False):
         print("checks", out["checks"])
 
 
+E5_MODEL, E5_REVISION = (
+    "intfloat/e5-small-v2",
+    "ffb93f3bd4047442299a41ebb6fa998a38507c52",
+)
+E5_QUERY, E5_PASSAGE = "query: ", "passage: "
+E5_RULE = (
+    "Pre-registered before the memory-encoder run, memory fixed at "
+    "RR_MEMORY (no grid): the finding 'the memory gains in dense "
+    "retrieval and the gain vanishes in the hybrid' replicates on "
+    "e5-small-v2 if the dense LOO macro gain has its 95% CI above 0 "
+    "AND the hybrid LOO macro gain is below half of the dense LOO "
+    "macro gain."
+)
+
+
+def memory_encoder():
+    """Repeat the memory's dense-vs-hybrid result on e5-small-v2.
+
+    The A1 finding (memory_lab: LOO +0.94 dense, +0.08 hybrid) on a
+    second encoder family, as lora_k1_base swapped the encoder: the
+    candidates and teacher targets stay those of prepare() (ensemble
+    z-scores over the bge-small hybrid top-50, all cached, no new pair
+    scored); the documents are re-embedded by e5-small-v2 ("passage: "
+    prefix, index.doc_embeddings) and the questions too ("query: ").
+    Base = e5 itself; free vectors by experts.fit_free (defaults);
+    pooled log of the three train sets; experts.memory at RR_MEMORY,
+    fixed, no grid. Hybrid alpha per dataset: best whole-dev nDCG@10 of
+    the base e5 hybrid over index.ALPHAS (first wins ties), as the
+    bge-small hybrid's alpha was picked; both arms use it. Reported: the
+    report half of dev (descriptive; alpha saw it) and LOO over the
+    train questions (own log row masked), dense and hybrid, with
+    paired_stats; the lambda 0 check; E5_RULE, saved before any result.
+    """
+    cap_vram()
+    from statistics import mean
+
+    import numpy as np
+    import torch
+    from sentence_transformers import SentenceTransformer
+
+    from moe_lora.data import DATASETS, check_leakage, dev_halves, load
+    from moe_lora.evaluate import DEVICE
+    from moe_lora.experts import fit_free, memory, prepare
+    from moe_lora.index import (
+        ALPHAS,
+        DENSE_BATCH,
+        MAX_LENGTH,
+        bm25,
+        doc_embeddings,
+    )
+    from moe_lora.teacher import ENSEMBLE
+
+    path = "runs/memory_encoder_e5.json"
+    start = t0 = time.time()
+    out = {
+        "git_commit": _git("rev-parse", "HEAD"),
+        "git_dirty": bool(
+            _git("status", "--porcelain", "-uall", "--", ".", ":!runs")
+        ),
+        "encoder": {"model": E5_MODEL, "revision": E5_REVISION},
+        "memory": RR_MEMORY,
+        "rule": E5_RULE,
+        "settings": {
+            "candidates": "prepare(): ensemble z-scores over the bge-small "
+            "hybrid top-50 of the train questions (teacher cache only)",
+            "encoder": f"{E5_MODEL}: documents '{E5_PASSAGE}' + text, "
+            f"questions '{E5_QUERY}' + text, normalized, max length "
+            f"{MAX_LENGTH}",
+            "memory": "fit_free defaults; pooled log keys = base train "
+            f"embeddings, residuals = free - base; memory at {RR_MEMORY}",
+            "alpha": "per dataset, best whole-dev nDCG@10 of the base e5 "
+            "hybrid over ALPHAS, first wins ties; both arms",
+            "report": "dev report half; descriptive (alpha picked on the "
+            "whole dev)",
+            "loo": "every train question, its own log row masked; train "
+            "qrels for evaluation only",
+            "stats": "paired_stats (gain x100, 95% normal CI, sign-flip p "
+            "10,000 seed 0, macro weights 1 / (3 n_dataset))",
+        },
+        "queries_train": {},
+        "missing_pairs": {},
+        "seconds": {},
+        "losses": {},
+    }
+    _save(out, path)
+    sets, halves, train_bm25, train_qrels = {}, {}, {}, {}
+    for name in DATASETS:
+        d = load(name)
+        check_leakage(d["queries"], d["qrels"])
+        s = sets[name] = prepare(
+            d, name, list(d["qrels"]["train"]), ENSEMBLE, f"{name}-train"
+        )
+        docs = doc_embeddings(
+            E5_MODEL, E5_REVISION, name, [E5_PASSAGE + x for x in d["docs"]]
+        )
+        s["docs"], s["docs_t"] = docs, torch.from_numpy(docs).to(DEVICE)
+        halves[name] = dev_halves(name, s["dev_qids"])
+        train_bm25[name] = bm25(d["docs"], s["texts"])
+        train_qrels[name] = {q: d["qrels"]["train"][q] for q in s["qids"]}
+        out["queries_train"][name] = len(s["texts"])
+        out["missing_pairs"][name] = s["missing_pairs"]
+        print(name, "ready", docs.shape, flush=True)
+    del d
+    peak_memory()
+    out["seconds"]["prepare"] = time.time() - t0
+
+    t0 = time.time()
+    model = SentenceTransformer(E5_MODEL, revision=E5_REVISION, device=DEVICE)
+    model.max_seq_length = MAX_LENGTH
+
+    def enc(texts):
+        """Encode question texts with the e5 query prefix (numpy)."""
+        return model.encode(
+            texts,
+            prompt=E5_QUERY,
+            batch_size=DENSE_BATCH,
+            normalize_embeddings=True,
+            convert_to_numpy=True,
+        )
+
+    base = {n: (enc(s["dev_texts"]), enc(s["texts"])) for n, s in sets.items()}
+    model = None
+    free = {}
+    for n, s in sets.items():
+        free[n], out["losses"][n] = fit_free(base[n][1], s)
+    keys = torch.from_numpy(np.concatenate([base[n][1] for n in DATASETS]))
+    res = torch.from_numpy(
+        np.concatenate([free[n] - base[n][1] for n in DATASETS])
+    )
+    offset = dict(
+        zip(
+            DATASETS,
+            np.cumsum(
+                [0] + [len(sets[n]["texts"]) for n in DATASETS]
+            ).tolist(),
+        )
+    )
+    out["seconds"]["base_and_free"] = time.time() - t0
+    print("free fit loss", out["losses"], flush=True)
+
+    def mem(e, mask=None, lam=RR_MEMORY["lam"]):
+        """Return embeddings e moved by the memory (numpy in and out)."""
+        x = torch.from_numpy(e)
+        return memory(
+            x,
+            x,
+            keys,
+            res,
+            RR_MEMORY["k"],
+            lam,
+            RR_MEMORY["temp"],
+            mask,
+        ).numpy()
+
+    t0 = time.time()
+    alpha, dev = (
+        {},
+        {m: {"base": {}, "memory": {}} for m in ["dense", "hybrid"]},
+    )
+    lam0 = 0.0
+    for n, s in sets.items():
+        args = (s["dev_bm25"], s["dev_qids"], s, s["dev_qrels"])
+        sw = sweep(base[n][0], *args, dense=True)
+        a = alpha[n] = max(
+            ALPHAS, key=lambda x: mean(sw[x][q] for q in s["dev_qids"])
+        )
+        dev["dense"]["base"][n], dev["hybrid"]["base"][n] = sw["dense"], sw[a]
+        sm = sweep(mem(base[n][0]), *args, alphas=[a], dense=True)
+        dev["dense"]["memory"][n], dev["hybrid"]["memory"][n] = (
+            sm["dense"],
+            sm[a],
+        )
+        z = sweep(mem(base[n][0], lam=0.0), *args, alphas=[a], dense=True)
+        lam0 = max(
+            lam0, *(abs(z["dense"][q] - sw["dense"][q]) for q in sw["dense"])
+        )
+    out["alpha"], out["check_lambda0"] = alpha, lam0
+    report = {n: halves[n]["report"] for n in DATASETS}
+    out["base_dev_macro"] = {
+        m: mean(100 * mean(dev[m]["base"][n].values()) for n in DATASETS)
+        for m in dev
+    }
+    out["report"] = {
+        m: paired_stats(dev[m]["memory"], dev[m]["base"], report) for m in dev
+    }
+    out["seconds"]["dev"] = time.time() - t0
+    _save(out, path)
+    print("alpha", alpha, "lambda0", lam0, "base dev", out["base_dev_macro"])
+
+    t0 = time.time()
+    loo = {m: {"base": {}, "memory": {}} for m in ["dense", "hybrid"]}
+    for n, s in sets.items():
+        args = (train_bm25[n], s["qids"], s, train_qrels[n])
+        mask = loo_mask(
+            torch.arange(offset[n], offset[n] + len(s["qids"])), len(keys)
+        )
+        b = sweep(base[n][1], *args, alphas=[alpha[n]], dense=True)
+        m = sweep(mem(base[n][1], mask), *args, alphas=[alpha[n]], dense=True)
+        loo["dense"]["base"][n], loo["hybrid"]["base"][n] = (
+            b["dense"],
+            b[alpha[n]],
+        )
+        loo["dense"]["memory"][n], loo["hybrid"]["memory"][n] = (
+            m["dense"],
+            m[alpha[n]],
+        )
+        print(n, "loo done", flush=True)
+    all_train = {n: s["qids"] for n, s in sets.items()}
+    out["loo"] = {
+        m: paired_stats(loo[m]["memory"], loo[m]["base"], all_train)
+        for m in loo
+    }
+    out["seconds"]["loo"] = time.time() - t0
+    dg, hg = out["loo"]["dense"]["macro"], out["loo"]["hybrid"]["macro"]
+    out["rule_result"] = {
+        "dense_ci_above_0": dg["ci95"][0] > 0,
+        "hybrid_below_half_dense": hg["gain"] < dg["gain"] / 2,
+        "replicates": dg["ci95"][0] > 0 and hg["gain"] < dg["gain"] / 2,
+    }
+    with open("runs/memory_lab_ensemble.json") as f:
+        ref = json.load(f)["loo"]
+    out["reference_bge_small_loo"] = {
+        m: {"gain": ref[m]["macro"]["gain"], "ci95": ref[m]["macro"]["ci95"]}
+        for m in ["dense", "hybrid"]
+    }
+    out["per_query"] = {
+        sp: {
+            m: {
+                arm: {
+                    n: {q: round(v, 6) for q, v in by.items()}
+                    for n, by in x.items()
+                }
+                for arm, x in v.items()
+            }
+            for m, v in r.items()
+        }
+        for sp, r in [("dev", dev), ("loo", loo)]
+    }
+    out["seconds"]["total"] = time.time() - start
+    out["versions"] = {lib: version(lib) for lib in LIBS}
+    _save(out, path)
+    for sp in ["report", "loo"]:
+        for m in ["dense", "hybrid"]:
+            r = out[sp][m]
+            print(
+                f"{sp:<7}{m:<7} macro {r['macro']['gain']:+.2f} "
+                f"[{r['macro']['ci95'][0]:.2f}, {r['macro']['ci95'][1]:.2f}]"
+                f" p {r['macro']['p']:.4f} |",
+                {n: round(r[n]["gain"], 2) for n in DATASETS},
+            )
+    print(
+        "rule",
+        out["rule_result"],
+        "| bge-small",
+        out["reference_bge_small_loo"],
+    )
+
+
 EX_ALPHA, EX_BETA, EX_K = 0.7, 0.6, 50
 EX_ARMS = ["hybrid", "rerank_gte", "fuse_gte", "cascade_margin_fuse_gte_0.5"]
 EX_PRIMARY, EX_REF = "fuse_gte", "hybrid"
@@ -11417,6 +11675,7 @@ if __name__ == "__main__":
             "final-test",
             "freeze-external",
             "external-test",
+            "memory-encoder",
         ],
     )
     parser.add_argument(
@@ -11489,4 +11748,5 @@ if __name__ == "__main__":
         "final-test": lambda: final_test(args.smoke),
         "freeze-external": lambda: freeze_external(args.smoke),
         "external-test": lambda: external_test(args.smoke),
+        "memory-encoder": memory_encoder,
     }[args.command]()
