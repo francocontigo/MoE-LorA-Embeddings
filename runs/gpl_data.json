@@ -1,0 +1,212 @@
+{
+ "git_commit": "2b1c279e8d0bd175a85d1aca7d07e7d1cb1047b1",
+ "git_dirty": false,
+ "breaks_premise": "re-indexing (allowed by D22); label-free",
+ "smoke": false,
+ "device": "cuda",
+ "settings": {
+  "generator": "BeIR/query-gen-msmarco-t5-base-v1 at f86569026d333fbf584ce9f8d86b49dc521a7db0 (no licence on the model card; MS MARCO fine-tune), tokenizer google-t5/t5-base at a9723ea7f1b39c1eae772870f3b547bf6ef7e6c1 (identical spiece.model), {'max_length': 64, 'do_sample': True, 'top_p': 0.95, 'top_k': 25}, input truncated to 512 tokens, batches of 32 documents longest first, torch seed 0, fp16 weights on CUDA (T5 wo kept fp32 by transformers), fp32 on CPU",
+  "documents": {
+   "queries_per_doc": 3,
+   "sampled": {
+    "fiqa": 4000
+   },
+   "rest": "all",
+   "sample": "random.Random(0).sample, sorted"
+  },
+  "dedupe": "gpl_dedupe: empty, equal (stripped, lower case) to a dev or test question text of any of the three datasets, repeat of a kept text; first kept wins",
+  "negatives": "2 per question, random.Random(0).sample of the base BAAI/bge-small-en-v1.5 dense top-50 (cached document embeddings, query prompt as index.dense) without the source document and without any document whose text equals the source's",
+  "labels": "teacher.score_pairs (fp32, as registered) of (question, source) and (question, negative) for ['Alibaba-NLP/gte-reranker-modernbert-base', 'ibm-granite/granite-embedding-reranker-english-r2'], tag <dataset>-gpl; sqlite commits every 2048 pairs",
+  "qrels": "never read",
+  "paid_calls": "none",
+  "cuts": {
+   "fiqa_documents": "4,000 sampled instead of 12,000: 12,000 puts gpl-train at ~4.5 h of T4, over the 3 h kaggle_run budget",
+   "epochs": "max 1 instead of 2 (read at 0.5 and 1.0): 2 epochs add ~1.4 h to gpl-train",
+   "labels": "ensemble only, the gte-only label variant dropped: ~1.1 h more at seed 0",
+   "seeds": "2 seeds at the pick (K1_SEEDS[:2]) instead of 3: the third adds ~0.45 h",
+   "budget": "each Kaggle run planned at <= 2.75 h of the 3 h BUDGET_S (T4 rates of runs/label_train_*.json, runs/both_towers.json)"
+  }
+ },
+ "teacher_config": {
+  "Alibaba-NLP/gte-reranker-modernbert-base": {
+   "revision": "f7481e6055501a30fb19d090657df9ec1f79ab2c",
+   "max_length": 512,
+   "batch": 16,
+   "precision": "fp32",
+   "params": 149605633
+  },
+  "ibm-granite/granite-embedding-reranker-english-r2": {
+   "revision": "d09d3d6971b689bf9c23839e45a470874d46e13a",
+   "max_length": 512,
+   "batch": 16,
+   "precision": "fp32",
+   "params": 149605633
+  }
+ },
+ "files": {
+  "nfcorpus": "cache/gpl__f86569026d33__seed0__nfcorpus__b6574d3adb58.json",
+  "scifact": "cache/gpl__f86569026d33__seed0__scifact__70b3bbd95727.json",
+  "fiqa": "cache/gpl__f86569026d33__seed0__fiqa__3096c3a9703b.json"
+ },
+ "counts": {
+  "nfcorpus": {
+   "generated": 10899,
+   "empty": 0,
+   "dev_test_text": 0,
+   "duplicate": 177,
+   "kept": 10722
+  },
+  "scifact": {
+   "generated": 15549,
+   "empty": 0,
+   "dev_test_text": 2,
+   "duplicate": 164,
+   "kept": 15383
+  },
+  "fiqa": {
+   "generated": 12000,
+   "empty": 0,
+   "dev_test_text": 0,
+   "duplicate": 154,
+   "kept": 11846
+  }
+ },
+ "examples": {
+  "nfcorpus": [
+   "when is statin use done",
+   "when do statins become available for breast cancer",
+   "statins versus cancer",
+   "statins after cancer diagnosis",
+   "what statin for breast cancer",
+   "statin after cancer diagnosis"
+  ],
+  "scifact": [
+   "how does diffusion affect white matter",
+   "when does brain adolescent white matter show in mri",
+   "what is the diffusion coefficient of cerebral white matter",
+   "which cytokines are secreted by myeloid suppressor cells",
+   "which cells are involved with an inflammatory response to mdsc",
+   "which mdsc cells are affected by mdsc"
+  ],
+  "fiqa": [
+   "definition of accredited investor",
+   "who is an accredited investor",
+   "who is the accredited investor",
+   "who was the first monopoly",
+   "which of the following is a monopoly?",
+   "what's the monopoly"
+  ]
+ },
+ "teachers": {
+  "gte": {
+   "model": "Alibaba-NLP/gte-reranker-modernbert-base",
+   "nfcorpus": {
+    "scored": 32158,
+    "seconds": 1126.783876657486,
+    "new": 32158,
+    "missing": 0,
+    "pairs": 32166,
+    "wall_seconds": 1134.9467296600342,
+    "pairs_per_second": 28.53963449973577
+   },
+   "scifact": {
+    "scored": 46149,
+    "seconds": 1451.4807410240173,
+    "new": 46149,
+    "missing": 0,
+    "pairs": 46149,
+    "wall_seconds": 1455.346619606018,
+    "pairs_per_second": 31.79442805933612
+   },
+   "fiqa": {
+    "scored": 35538,
+    "seconds": 638.2100706100464,
+    "new": 35538,
+    "missing": 0,
+    "pairs": 35538,
+    "wall_seconds": 641.5282497406006,
+    "pairs_per_second": 55.68385965146282
+   }
+  },
+  "granite": {
+   "model": "ibm-granite/granite-embedding-reranker-english-r2",
+   "nfcorpus": {
+    "scored": 32158,
+    "seconds": 1165.3113994598389,
+    "new": 32158,
+    "missing": 0,
+    "pairs": 32166,
+    "wall_seconds": 1175.6820435523987,
+    "pairs_per_second": 27.59605716970272
+   },
+   "scifact": {
+    "scored": 46149,
+    "seconds": 1503.1507074832916,
+    "new": 46149,
+    "missing": 0,
+    "pairs": 46149,
+    "wall_seconds": 1506.9764020442963,
+    "pairs_per_second": 30.701512343540557
+   },
+   "fiqa": {
+    "scored": 35538,
+    "seconds": 659.8909800052643,
+    "new": 35538,
+    "missing": 0,
+    "pairs": 35538,
+    "wall_seconds": 663.2043890953064,
+    "pairs_per_second": 53.8543503045253
+   }
+  }
+ },
+ "seconds": {
+  "generation": {
+   "nfcorpus": {
+    "seconds": 143.73779463768005,
+    "documents": 3633,
+    "documents_per_second": 25.275188718891144
+   },
+   "scifact": {
+    "seconds": 196.1083493232727,
+    "documents": 5183,
+    "documents_per_second": 26.429267060138557
+   },
+   "fiqa": {
+    "seconds": 107.31387734413147,
+    "documents": 4000,
+    "documents_per_second": 37.273836433149725
+   }
+  },
+  "negatives": {
+   "nfcorpus": 8.91293740272522,
+   "scifact": 9.076801061630249,
+   "fiqa": 14.029478311538696
+  },
+  "teacher": {
+   "gte nfcorpus": 1134.9467499256134,
+   "gte scifact": 1455.3466358184814,
+   "gte fiqa": 641.5282583236694,
+   "granite nfcorpus": 1175.682052373886,
+   "granite scifact": 1506.9764108657837,
+   "granite fiqa": 663.2043969631195
+  },
+  "load": 16.481720685958862,
+  "total": 7075.027484416962
+ },
+ "peak_vram_gb": 3.240234375,
+ "peak_ram_gb": 3.7661056518554688,
+ "device_used_gb": 0.1336669921875,
+ "reserved_now_gb": 0.0,
+ "versions": {
+  "torch": "2.15.0+cu132",
+  "sentence-transformers": "6.3.0",
+  "transformers": "5.24.1",
+  "bm25s": "0.3.17",
+  "PyStemmer": "3.1.0",
+  "datasets": "5.2.0",
+  "pytrec-eval-terrier": "0.5.11",
+  "numpy": "2.5.5",
+  "scipy": "1.18.1",
+  "peft": "0.22.0"
+ }
+}
