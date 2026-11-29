@@ -3578,6 +3578,923 @@ def rerank_dev():
     print(f"peak RAM {out['peak_ram_gb']:.2f} GB, {out['seconds']['total'] / 60:.1f} min")
 
 
+# Block L (D22): labels as references and curves
+LQ_KS = (1, 3, 5)
+LC_FRACS = (0.01, 0.1, 1.0)
+LC_SUBSET_SEED = 0
+LC_GRID = [{"lr": lr} for lr in (1e-5, 3e-5)]
+# ponytail: cut to fit the 3 h Kaggle budget (full design, ~4-5 T4 hours: LC_EPOCHS 3, LC_SEEDS 3 / 2 / 2,
+# LC_TUNE_LR_SMALL True); cost: epoch 3 untested, 2 seeds at p = 1 and 1 below it, small p reuse the p = 1 lr
+LC_EPOCHS = 2
+LC_MIN_STEPS = 200  # training steps over LC_EPOCHS for every fraction: an epoch repeats the subset to reach it
+LC_HARD_NEG = 7
+LC_SEEDS = {1.0: K1_SEEDS[:2], 0.1: K1_SEEDS[:1], 0.01: K1_SEEDS[:1]}
+LC_TUNE_LR_SMALL = False  # False: fractions below 1.0 train at the lr of the p = 1.0 pick (epochs still picked per fraction)
+LC_CUTS = {  # written to settings.cuts
+    "epochs": "max 2 instead of 3: epoch 3 untested",
+    "seeds": "2 at p = 1.0 instead of 3, 1 at p = 0.1 and 0.01 instead of 2: no seed std below p = 1.0, a 2-seed one at p = 1.0",
+    "lr_small_fractions": "p = 0.1 and 0.01 train at the p = 1.0 pick's lr instead of the lr grid (epochs still picked per fraction)",
+    "budget": "the full design is ~4.6-5.4 T4 hours, the cut ~2.4-2.8, against <= 2.75 h of the 3 h kaggle_run BUDGET_S: runs/both_towers.json "
+    "T4 rates x the step-cost ratio measured on the GTX 1650 (3.95, fp32) / an UNMEASURED T4 fp16 speedup of 2.5-3x"}
+LC_VRAM_GB = 12  # D22 lifts the 2 GB cap: 32 questions x 8 documents per step with gradients (T4: 16 GB)
+
+
+def label_metrics(order, qrels, ks=LQ_KS):
+    """A labeller's ranking of candidate lists against qrels. order {qid: [doc ids, best first]}.
+    Over the questions with a relevant document (grade > 0; the others are counted, not scored):
+    nDCG@10 (pytrec_eval on rank scores, so ties never reorder), per k precision and recall of
+    "top-k = positive" (recall over all the question's relevant documents, in the list or not),
+    top1_relevant (= p@1) and pool_recall (share of the relevant documents inside the list). Means
+    x100; also the per-query nDCG@10."""
+    from statistics import mean
+
+    rel = {q: {doc for doc, g in qrels.get(q, {}).items() if g > 0} for q in order}
+    qs = [q for q in order if rel[q]]
+    _, nd = ndcg10({q: qrels[q] for q in qs}, {q: {doc: float(len(order[q]) - i) for i, doc in enumerate(order[q])} for q in qs})
+    out = {"queries": len(qs), "no_relevant": len(order) - len(qs), "ndcg10": 100 * mean(nd.values())}
+    for k in ks:
+        hit = {q: len(set(order[q][:k]) & rel[q]) for q in qs}
+        out[f"p@{k}"] = 100 * mean(hit[q] / k for q in qs)
+        out[f"r@{k}"] = 100 * mean(hit[q] / len(rel[q]) for q in qs)
+    out["top1_relevant"] = 100 * mean(order[q][0] in rel[q] for q in qs)
+    out["pool_recall"] = 100 * mean(len(set(order[q]) & rel[q]) / len(rel[q]) for q in qs)
+    return out, nd
+
+
+def label_quality():
+    """L1: how good are the teachers as labellers? Train and dev questions of the three datasets,
+    their hybrid top-50 (teacher.candidates, the cached lists) scored by gte, granite and the
+    ensemble (cache reads only): label_metrics of each teacher ordering, of the first-stage order and
+    of the oracle order, against the qrels of the split; Kendall tau-b between gte and granite per
+    question. Pure measurement: no training, no selection. Train qrels for evaluation only."""
+    cap_vram()
+    from statistics import mean
+
+    import numpy as np
+    from scipy.stats import kendalltau
+
+    from moe_lora.data import DATASETS, check_leakage, load
+    from moe_lora.experts import scored_only
+    from moe_lora.teacher import ENSEMBLE, candidates, ensemble, oracle, teacher_run
+
+    path = "runs/label_quality.json"
+    breaks = "reads train qrels for evaluation only"
+    tnames = dict(zip(["gte", "granite"], ENSEMBLE))
+    start = time.time()
+    out = {"git_commit": _git("rev-parse", "HEAD"), "git_dirty": bool(_git("status", "--porcelain", "-uall", "--", ".", ":!runs")),
+           "breaks_premise": breaks, "teachers": ENSEMBLE,
+           "settings": {"breaks_premise": breaks, "candidates": "teacher.candidates: hybrid top-50 at the teacher-dev alpha, train and dev "
+                        "questions in one pass (the lists the teachers scored); pairs missing from either teacher's cache dropped "
+                        "(experts.scored_only, strict reads, counted in missing_pairs)",
+                        "orderings": "first_stage: fusion score order; gte / granite: raw score, ties by fusion order; ensemble: mean of "
+                        "the per-question z-scores (teacher.ensemble); oracle: qrels grade (the list's ceiling)",
+                        "metrics": f"label_metrics, k in {list(LQ_KS)}, against the split's qrels, grade > 0 = relevant; questions without "
+                        "a relevant document left out (no_relevant)",
+                        "agreement": "per question Kendall tau-b (scipy) between the raw gte and granite scores over its list; NaN "
+                        "(a constant list) counted and left out of the distribution",
+                        "teacher_dev_match": "the dev rows match runs/teacher_dev.json except NFCorpus, off by 0.02-0.05: duplicate "
+                        "documents tie, broken here by fusion order (rank scores) and there by doc id inside pytrec_eval",
+                        "test": "never read (check_leakage, candidates refuses test ids)", "paid_calls": "none"},
+           "metrics": {}, "macro": {}, "agreement": {}, "missing_pairs": {}, "per_query_ndcg10": {}, "seconds": {}}
+    dist = lambda v: {"mean": float(np.mean(v)), **{f"q{round(100 * p)}": float(np.quantile(v, p)) for p in (0.1, 0.25, 0.5, 0.75, 0.9)}}
+    for name in DATASETS:
+        t0 = time.time()
+        d = load(name)
+        check_leakage(d["queries"], d["qrels"])
+        splits = {"train": (list(d["qrels"]["train"]), f"{name}-train"), "dev": (list(d["qrels"]["dev"]), name)}
+        alpha, cands = candidates(d, name, list(dict.fromkeys([q for qids, _ in splits.values() for q in qids])))
+        with open("runs/teacher_dev.json") as f:  # other lists would not be in the cache
+            if alpha != json.load(f)["alpha"][name]:
+                raise ValueError("fusion weight differs from the teacher-dev run")
+        for sp, (qids, tag) in splits.items():
+            c, runs, miss = scored_only({q: cands[q] for q in qids}, [teacher_run(m, d, {q: cands[q] for q in qids}, tag)[0] for m in ENSEMBLE])
+            c = {q: v for q, v in c.items() if v}
+            runs = dict(zip(tnames, runs)) | {"ensemble": ensemble(runs), "oracle": oracle(c, d["qrels"][sp])}
+            orders = {"first_stage": {q: list(v) for q, v in c.items()}}
+            orders |= {t: {q: sorted(v, key=lambda doc, r=r[q]: -r[doc]) for q, v in c.items()} for t, r in runs.items()}
+            out["missing_pairs"].setdefault(sp, {})[name] = {"pairs": miss, "of": sum(len(cands[q]) for q in qids)}
+            res = {t: label_metrics(o, d["qrels"][sp]) for t, o in orders.items()}
+            out["metrics"].setdefault(sp, {})[name] = {t: r[0] for t, r in res.items()}
+            out["per_query_ndcg10"].setdefault(sp, {})[name] = {t: {q: round(v, 4) for q, v in r[1].items()} for t, r in res.items()}
+            g, r = runs["gte"], runs["granite"]
+            tau = np.array([kendalltau([g[q][doc] for doc in v], [r[q][doc] for doc in v]).statistic for q, v in c.items()])
+            out["agreement"].setdefault(sp, {})[name] = {"kendall_tau_gte_granite": dist(tau[~np.isnan(tau)]), "nan": int(np.isnan(tau).sum())}
+            print(name, sp, {t: round(m["ndcg10"], 2) for t, m in out["metrics"][sp][name].items()}, flush=True)
+        out["seconds"][name] = time.time() - t0
+        _save(out, path)
+        del d, cands
+    keys = ["ndcg10", *(f"{m}@{k}" for k in LQ_KS for m in "pr"), "top1_relevant", "pool_recall"]
+    out["macro"] = {sp: {t: {k: mean(by[n][t][k] for n in DATASETS) for k in keys} for t in by[DATASETS[0]]} for sp, by in out["metrics"].items()}
+    out["seconds"]["total"] = time.time() - start
+    out["versions"] = {lib: version(lib) for lib in LIBS}
+    _save(out, path)
+    peak_memory()
+    for sp, by in out["macro"].items():
+        print(sp, "macro", {t: {k: round(v, 1) for k, v in m.items() if k in ("ndcg10", "p@1", "r@5")} for t, m in by.items()})
+    print(f"peak RAM {out['peak_ram_gb']:.2f} GB, {out['seconds']['total'] / 60:.1f} min")
+
+
+def nested_subsets(qids, fracs, seed):
+    """{p: the first max(1, round(p x n)) of one fixed random order of the sorted qids}: nested
+    across fractions (a smaller p is a prefix of a larger one) and deterministic in seed."""
+    import numpy as np
+
+    order = [str(q) for q in np.random.default_rng(seed).permutation(sorted(qids))]
+    return {p: order[:max(1, round(p * len(order)))] for p in fracs}
+
+
+def lc_negatives(cands, rel):
+    """Hard-negative pool of one question: its candidate documents that are not relevant to it."""
+    return [doc for doc in cands if doc not in rel]
+
+
+def lc_batch(b, s, k):
+    """Columns of one label-curve step for the question indices b of a set s (pos, neg, rel per
+    question): one relevant document drawn per question (column r is question r's positive), then
+    up to k of its hard negatives drawn without replacement; and the in-batch false-negative mask,
+    True where a column is relevant to the row's question but is not its own positive."""
+    import random
+
+    cols = [random.choice(s["pos"][i]) for i in b] + [j for i in b for j in random.sample(s["neg"][i], min(k, len(s["neg"][i])))]
+    return cols, [[j in s["rel"][i] and c != r for c, j in enumerate(cols)] for r, i in enumerate(b)]
+
+
+def label_curve(smoke=False):
+    """L3: label-efficiency curve of the supervised first stage. bge-small, both towers (shared
+    weights, full fine-tune, re-indexed) as both_towers, with LC_HARD_NEG hard negatives per question
+    from its hybrid top-50 plus in-batch, in-batch relevant columns masked, fp16 autocast on CUDA;
+    trained on nested fractions LC_FRACS of each dataset's train questions. Per fraction: lr grid at
+    seed 0 with dense dev after every epoch, two_way pick, then LC_SEEDS at the pick with dense,
+    hybrid (alpha on select) and hybrid top-50 + gte fusion (beta on select; dev pairs missing from
+    the cache scored on the GPU). smoke: SMOKE_QUESTIONS // 8 per dataset, corpus cut to SMOKE_DOCS, one
+    grid point, one epoch, one seed, teacher cache only (missing pairs left unscored)."""
+    cap_vram(gb=LC_VRAM_GB)
+    import random
+    from statistics import mean, stdev
+
+    import numpy as np
+    import torch
+    import torch.nn.functional as F
+    from sentence_transformers.util import batch_to_device
+
+    import moe_lora.teacher as teacher
+    from moe_lora.data import DATASETS, check_leakage, dev_halves, load
+    from moe_lora.evaluate import DEVICE
+    from moe_lora.experts import BATCH, WARMUP, embed, student
+    from moe_lora.index import ALPHAS, DENSE_BATCH, DENSE_MODEL, DENSE_QUERY_PROMPT, DENSE_REVISION, MAX_LENGTH, bm25, cache_path, search, to_run
+    from moe_lora.teacher import CANDIDATES, ENSEMBLE, candidates, teacher_run
+
+    amp = DEVICE == "cuda"
+    grid, epochs = (LC_GRID[:1], 1) if smoke else (LC_GRID, LC_EPOCHS)
+    min_steps = 3 if smoke else LC_MIN_STEPS
+    seeds = {p: K1_SEEDS[:1] for p in LC_FRACS} if smoke else LC_SEEDS
+    if smoke:  # CPU: no teacher on the GPU, so cache reads only and every missing pair stays unscored
+        teacher.MISSING_MAX = 1.0
+    path = "cache/label_curve_smoke.json" if smoke else "runs/label_curve.json"  # smoke numbers never reach runs/
+    breaks = "train qrels and re-indexing (allowed by D22)"
+    start = t0 = time.time()
+    out = _control_out(breaks, {
+        "model": f"{DENSE_MODEL} full fine-tune (both towers, shared weights, no LoRA), gradient checkpointing, backbone dropout on, "
+        f"fp16 autocast with a GradScaler on CUDA ({amp} here), VRAM cap {LC_VRAM_GB} GB",
+        "loss": f"InfoNCE at tau {BT_TAU}: each question against the batch's positives (one relevant document drawn per question) and "
+        f"hard negatives (up to {LC_HARD_NEG} per question, drawn without replacement every step from the non-relevant documents of its "
+        "hybrid top-50, teacher.candidates); a column relevant to the question other than its own positive is masked (lc_batch)",
+        "fractions": f"p in {list(LC_FRACS)} of each dataset's train questions with a relevant document: nested_subsets (seed "
+        f"{LC_SUBSET_SEED}, the 1% inside the 10% inside the 100%)",
+        "epochs": f"up to {epochs}, dense dev after each; an epoch is `passes` reshuffled passes over the subset, passes = max(1, "
+        f"ceil({min_steps} / ({epochs} x steps per pass))) so the smallest p still trains >= {min_steps} steps",
+        "optimizer": f"AdamW, weight decay 0, linear warmup over {WARMUP} of the first epoch, then constant; batch {BATCH} questions of "
+        f"one dataset; doc length {BT_DOC_LEN} in training, {MAX_LENGTH} in evaluation", "grid": grid,
+        "grid_small_fractions": "the same grid" if LC_TUNE_LR_SMALL or smoke else "the lr of the p = 1.0 pick only (run first); "
+        "epochs still picked per fraction", "order": "fractions from the largest down; the JSON is saved after every grid point and seed",
+        "seeds": {str(p): v for p, v in seeds.items()},
+        "evaluation": "every dev evaluation re-encodes the corpus (fp16 autocast on CUDA, no cache written); base = the untrained model "
+        "evaluated the same way in this run",
+        "hybrid": "convex(dense top-1000, BM25 top-1000, alpha), alpha per dataset and model = best mean on the select half over "
+        "index.ALPHAS (first wins ties), used in both two_way directions (as rerank_dev)",
+        "fuse_gte": f"the hybrid top-{CANDIDATES} reordered by (1 - beta) z(hybrid) + beta z(gte) (rerank_dev.fuse_order), beta in "
+        f"{RR_BETAS} per dataset and model on select (first wins ties); report->select re-picks beta on report; dev pairs missing from "
+        "the gte cache are scored on the GPU (dev only)",
+        "reference": "this run's own base (untrained model, same pipeline) is the reference; runs/rerank_dev.json per_query dev fuse_gte "
+        "and dev_beta_on_report fuse_gte are also compared when present, and checks.base_fuse_vs_rerank_dev_mean_abs_diff is a sanity "
+        "check only: rerank_dev dropped uncached pairs (masked on both teachers) and used the fp32 cached index, this run scores them and "
+        "encodes in fp16", "cuts": LC_CUTS, "test": "never read", "paid_calls": "none"})
+    out.update(smoke=smoke, fracs=list(LC_FRACS), dropped_no_relevant={}, checks={}, curve={}, sizes={}, teacher_pairs_scored=[])
+    data, ev, halves, td = {}, {}, {}, {}
+    for name in DATASETS:
+        d = load(name)
+        check_leakage(d["queries"], d["qrels"])
+        pos = {doc: i for i, doc in enumerate(d["doc_ids"])}
+        qrels = d["qrels"]["train"]
+        rel = {q: {pos[doc] for doc, g in r.items() if g > 0 and doc in pos} for q, r in qrels.items()}
+        qids = [q for q in qrels if rel[q]]
+        out["dropped_no_relevant"][name] = len(qrels) - len(qids)
+        qids = qids[:SMOKE_QUESTIONS // 8] if smoke else qids  # an eighth: 8 documents per question; 16 questions took 4.2 GB RAM on CPU
+        _, cands = candidates(d, name, qids)
+        data[name] = {"qids": qids, "texts": [d["queries"][q] for q in qids], "rel": [rel[q] for q in qids], "pos": [sorted(rel[q]) for q in qids],
+                      "neg": [lc_negatives([pos[doc] for doc in cands[q]], rel[q]) for q in qids], "docs": d["docs"]}
+        at = {q: i for i, q in enumerate(qids)}
+        data[name]["subset"] = {p: sorted(at[q] for q in v) for p, v in nested_subsets(qids, LC_FRACS, LC_SUBSET_SEED).items()}
+        dev = list(d["qrels"]["dev"])
+        keep = list(range(len(d["docs"])))
+        if smoke:
+            dev_rel = {pos[doc] for q in dev for doc in d["qrels"]["dev"][q] if doc in pos}
+            keep = sorted(sorted(dev_rel)[:SMOKE_DOCS] + [i for i in keep if i not in dev_rel][:max(0, SMOKE_DOCS - len(dev_rel))])
+        dev_texts = [d["queries"][q] for q in dev]
+        ev[name] = {"docs": [d["docs"][i] for i in keep], "doc_ids": [d["doc_ids"][i] for i in keep], "dev_qids": dev, "dev_texts": dev_texts,
+                    "dev_qrels": d["qrels"]["dev"], "bm25": bm25([d["docs"][i] for i in keep], dev_texts),
+                    "cache": None if smoke else cache_path(DENSE_MODEL, DENSE_REVISION, name, d["docs"], "npy")}
+        td[name] = {"queries": {q: d["queries"][q] for q in dev}, "doc_ids": d["doc_ids"], "docs": d["docs"]}  # teacher_run's view of d
+        halves[name] = dev_halves(name, dev)
+        out["queries_train"][name], out["halves"][name] = len(qids), {h: len(q) for h, q in halves[name].items()}
+        out["sizes"][name] = {str(p): len(v) for p, v in data[name]["subset"].items()}
+        print(name, "ready", len(qids), "train questions,", len(keep), "documents", out["sizes"][name], flush=True)
+    del d, cands
+    peak_memory()
+    out["seconds"]["prepare"] = time.time() - t0
+    sel = {n: halves[n]["select"] for n in DATASETS}
+    rep = {n: halves[n]["report"] for n in DATASETS}
+    m100 = lambda pq, ids: 100 * mean(pq[x] for x in ids)
+    sec = out["seconds"]
+    sec.update(fit_epochs=[], encode=[], full_eval=[])
+
+    def make(seed):
+        model = student(seed, lora=None)
+        model[0].auto_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        return model
+
+    def fit(model, cfg, n_epochs, p, passes):
+        opt = torch.optim.AdamW(model.parameters(), lr=cfg["lr"], weight_decay=0.0)
+        scaler = torch.amp.GradScaler(DEVICE, enabled=amp)
+        warm = max(1, math.ceil(WARMUP * passes * sum(math.ceil(len(s["subset"][p]) / BATCH) for s in data.values())))
+        step = 0
+        for epoch in range(1, n_epochs + 1):
+            t = time.time()
+            sub = {n: torch.tensor(s["subset"][p]) for n, s in data.items()}
+            batches = [(n, ix[b].tolist()) for _ in range(passes) for n, ix in sub.items() for b in torch.randperm(len(ix)).split(BATCH)]
+            random.shuffle(batches)
+            model.train()
+            total = 0.0
+            for n, b in batches:
+                step += 1
+                for g in opt.param_groups:
+                    g["lr"] = cfg["lr"] * min(1.0, step / warm)
+                s = data[n]
+                cols, fn = lc_batch(b, s, LC_HARD_NEG)
+                with torch.autocast(DEVICE, dtype=torch.float16, enabled=amp):
+                    q = embed(model, [s["texts"][i] for i in b])
+                    model.max_seq_length = BT_DOC_LEN
+                    D = model(batch_to_device(model.preprocess([s["docs"][j] for j in cols]), DEVICE))["sentence_embedding"]
+                    model.max_seq_length = MAX_LENGTH
+                D = F.normalize(D.float(), dim=-1)
+                logits = (q.float() @ D.T / BT_TAU).masked_fill(torch.tensor(fn, device=DEVICE), float("-inf"))
+                loss = F.cross_entropy(logits, torch.arange(len(b), device=DEVICE))
+                opt.zero_grad()
+                scaler.scale(loss).backward()
+                scaler.step(opt)
+                scaler.update()
+                total += loss.item()
+            sec["fit_epochs"].append({"p": p, "steps": len(batches), "seconds": time.time() - t})
+            yield epoch, total / len(batches)
+
+    def encode(model):  # {name: (dev query embeddings, document embeddings)}, numpy fp32
+        model.eval()
+        t, r = time.time(), {}
+        with torch.autocast(DEVICE, dtype=torch.float16, enabled=amp):
+            for n, s in ev.items():
+                kw = {"batch_size": DENSE_BATCH, "normalize_embeddings": True, "convert_to_numpy": True}
+                r[n] = (model.encode(s["dev_texts"], prompt=DENSE_QUERY_PROMPT, **kw).astype(np.float32), model.encode(s["docs"], **kw).astype(np.float32))
+        sec["encode"].append(time.time() - t)
+        return r
+
+    def dense_pq(enc):
+        return {n: ndcg10(s["dev_qrels"], to_run(s["dev_qids"], s["doc_ids"], search(enc[n][0], enc[n][1])))[1] for n, s in ev.items()}
+
+    def full_eval(model):
+        """dense, hybrid and fuse_gte per-query values of one model; fuse_rep: beta picked on report."""
+        enc, t = encode(model), time.time()
+        r = {k: {} for k in ["dense", "hybrid", "fuse_gte", "fuse_gte_rep"]} | {"alpha": {}, "beta": {}, "uncached_pairs": {}}
+        for n, s in ev.items():
+            q, docs = enc[n]
+            idx = {"docs": docs, "doc_ids": s["doc_ids"]}
+            sw = sweep(q, s["bm25"], s["dev_qids"], idx, s["dev_qrels"], dense=True)
+            a = r["alpha"][n] = max(ALPHAS, key=lambda x: m100(sw[x], sel[n]))
+            r["dense"][n], r["hybrid"][n] = sw["dense"], sw[a]
+            ids, fs = first_stage_top(q, s["bm25"], idx, a, CANDIDATES)
+            run, st = teacher_run(ENSEMBLE[0], td[n], {x: dict.fromkeys(i) for x, i in zip(s["dev_qids"], ids)}, f"{n}-labelcurve", strict=smoke)
+            out["teacher_pairs_scored"].append({"dataset": n, "new": st["new"], "seconds_total_tag": st["seconds"], "scored_total_tag": st["scored"]})
+            T = np.array([[run.get(x, {}).get(doc, np.nan) for doc in i] for x, i in zip(s["dev_qids"], ids)])
+            r["uncached_pairs"][n] = int(np.isnan(T).sum())
+            curve = {}
+            for b in RR_BETAS:
+                o = fuse_order(fs, T, b)
+                curve[b] = ndcg10(s["dev_qrels"], {x: {i[j]: float(len(oo) - k) for k, j in enumerate(oo)} for x, i, oo in zip(s["dev_qids"], ids, o)})[1]
+            r["beta"][n] = {h: max(RR_BETAS, key=lambda b: m100(curve[b], ix[n])) for h, ix in [("select", sel), ("report", rep)]}
+            r["fuse_gte"][n], r["fuse_gte_rep"][n] = curve[r["beta"][n]["select"]], curve[r["beta"][n]["report"]]
+            if s["cache"] is not None and n not in out["checks"]:  # the first evaluation is base: compare with the fp32 cached index
+                out["checks"][n] = {"base_vs_cache_max_abs_diff": float(np.abs(docs - np.load(s["cache"])).max())}
+        sec["full_eval"].append(time.time() - t)
+        return r
+
+    def tw_fuse(pq, pq_rep, ref, ref_rep):  # select->report at the select betas, report->select at the report betas
+        return {"select->report": two_way({"p": pq}, halves, ref=ref)["select->report"],
+                "report->select": two_way({"p": pq_rep}, halves, ref=ref_rep)["report->select"]}
+
+    def tw_arms(pq, ref):  # one model's (or a seed mean's) arms against ref's
+        return {a: two_way({"p": pq[a]}, halves, ref=ref[a]) for a in ["dense", "hybrid"]} | {
+            "fuse_gte": tw_fuse(pq["fuse_gte"], pq["fuse_gte_rep"], ref["fuse_gte"], ref["fuse_gte_rep"])}
+
+    base = full_eval(make(0))
+    out["base"] = {k: base[k] for k in ["alpha", "beta", "uncached_pairs"]}
+    try:
+        with open("runs/rerank_dev.json") as f:
+            rr = json.load(f)["per_query"]
+        rr = {"fuse_gte": rr["dev"]["fuse_gte"], "fuse_gte_rep": rr["dev_beta_on_report"]["fuse_gte"]}
+        out["checks"]["base_fuse_vs_rerank_dev_mean_abs_diff"] = {n: mean(abs(base["fuse_gte"][n][x] - rr["fuse_gte"][n][x]) for x in base["fuse_gte"][n])
+                                                                  for n in DATASETS}
+    except (FileNotFoundError, KeyError):
+        rr = None
+        out["checks"]["rerank_dev"] = "runs/rerank_dev.json has no per_query yet: fuse_gte compared with this run's base only"
+    rnd = lambda pq: {a: {n: {x: round(v, 6) for x, v in by.items()} for n, by in v.items()} for a, v in pq.items()}
+    out["per_query"] = {"base": rnd({a: base[a] for a in ["dense", "hybrid", "fuse_gte", "fuse_gte_rep"]})}
+    _save(out, path)
+
+    runs, train_args = {p: [] for p in LC_FRACS}, {}
+
+    def seed_runs(p, todo):  # train and evaluate the seeds todo at p's pick, then the seed mean of every seed so far
+        c, (cfg, ep, passes) = out["curve"][str(p)], train_args[p]
+        for seed in todo:
+            model = None
+            model = make(seed)
+            loss = [x for _, x in fit(model, cfg, ep, p, passes)]
+            runs[p].append(full_eval(model))
+            c["seeds"].append({"seed": seed, "loss": loss, **{k: runs[p][-1][k] for k in ["alpha", "beta", "uncached_pairs"]},
+                               "vs_base": tw_arms(runs[p][-1], base)})
+            model = None
+            _save(out, path)
+        avg = {a: {n: {x: mean(r[a][n][x] for r in runs[p]) for x in base[a][n]} for n in DATASETS} for a in ["dense", "hybrid", "fuse_gte", "fuse_gte_rep"]}
+        out["per_query"][str(p)] = rnd(avg)
+        c["seed_mean_vs_base"] = tw_arms(avg, base)
+        if rr is not None:
+            c["seed_mean_fuse_gte_vs_rerank_dev"] = tw_fuse(avg["fuse_gte"], avg["fuse_gte_rep"], rr["fuse_gte"], rr["fuse_gte_rep"])
+        rep_macro = lambda r, a: r["vs_base"][a]["select->report"]["reported"]["macro"]
+        c["seed_std_report_macro"] = {a: stdev(rep_macro(s, a) for s in c["seeds"]) if len(runs[p]) > 1 else None for a in ["dense", "hybrid", "fuse_gte"]}
+        out["summary_report_macro_delta"] = {str(q): {a: r["select->report"]["delta"]["macro"] for a, r in out["curve"][str(q)]["seed_mean_vs_base"].items()}
+                                             for q in LC_FRACS if runs[q]}
+        for a, r in c["seed_mean_vs_base"].items():
+            _print_two_way(f"p {p} seeds {[s['seed'] for s in c['seeds']]} mean {a}", r)
+        _save(out, path)
+
+    # order: grid and first seed of every fraction (largest first), then the extra seeds, so a budget stop costs those
+    top = max(LC_FRACS)
+    for p in sorted(LC_FRACS, reverse=True):
+        per_pass = sum(math.ceil(len(s["subset"][p]) / BATCH) for s in data.values())
+        passes = max(1, math.ceil(min_steps / (epochs * per_pass)))
+        c = out["curve"][str(p)] = {"passes": passes, "steps_per_epoch": passes * per_pass, "grid": []}
+        pq, configs = {}, {}
+        for cfg in grid if p == top or LC_TUNE_LR_SMALL else [{"lr": out["curve"][str(top)]["pick"]["lr"]}]:
+            model = None
+            model = make(0)
+            hist = []
+            for e, loss in fit(model, cfg, epochs, p, passes):
+                key = f"lr{cfg['lr']}_ep{e}"
+                configs[key], pq[key] = (cfg, e), dense_pq(encode(model))
+                hist.append({"epoch": e, "loss": loss})
+            c["grid"].append({**cfg, "epochs": hist})
+            c["two_way"] = two_way(pq, halves, ref=base["dense"])
+            _save(out, path)
+        _print_two_way(f"p {p} grid seed 0", c["two_way"])
+        cfg, ep = configs[c["two_way"]["select->report"]["pick"]]
+        c["pick"] = {**cfg, "epochs": ep}
+        c["same_pick_both_ways"] = c["two_way"]["select->report"]["pick"] == c["two_way"]["report->select"]["pick"]
+        c["seeds"], train_args[p] = [], (cfg, ep, passes)
+        model = None
+        seed_runs(p, seeds[p][:1])
+    for p in sorted(LC_FRACS, reverse=True):
+        if seeds[p][1:]:
+            seed_runs(p, seeds[p][1:])
+    out["seconds"]["total"] = time.time() - start
+    out["versions"] = {lib: version(lib) for lib in LIBS}
+    _save(out, path)
+    peak_memory()
+    print(f"peak VRAM {out['peak_vram_gb']:.2f} GB, peak RAM {out['peak_ram_gb']:.2f} GB, {out['seconds']['total'] / 60:.1f} min")
+
+
+# Block L2 (D22, research log 10.0): GPL-style label-free domain adaptation (Wang et al., NAACL 2022, "GPL: Generative Pseudo
+# Labeling for Unsupervised Domain Adaptation of Dense Retrieval"): questions generated from the corpus, hard negatives from
+# the base dense index, cross-encoder margins, MarginMSE on both towers, corpus re-indexed. No qrels in training.
+GPL_BREAKS = "re-indexing (allowed by D22); label-free"
+# model card declares no licence (T5-base, Apache-2.0, fine-tuned on MS MARCO, whose terms are research-only)
+GPL_GEN, GPL_GEN_REVISION = "BeIR/query-gen-msmarco-t5-base-v1", "f86569026d333fbf584ce9f8d86b49dc521a7db0"
+# the generator repo ships only spiece.model, which needs sentencepiece (not installed); t5-base (Apache-2.0) has the same
+# spiece.model (sha256 d60acb128cf7b7f2536e8f38a5b18a05535c9e14c7a355904270e15b0945ea86) plus a tokenizer.json
+GPL_TOKENIZER, GPL_TOKENIZER_REVISION = "google-t5/t5-base", "a9723ea7f1b39c1eae772870f3b547bf6ef7e6c1"
+GPL_GEN_ARGS = {"max_length": 64, "do_sample": True, "top_p": 0.95, "top_k": 25}  # BEIR QueryGenerator defaults, which GPL calls
+GPL_GEN_INPUT, GPL_GEN_BATCH = 512, 32  # document tokens fed to the generator (BEIR: the T5 maximum); documents per generate()
+GPL_Q_PER_DOC = 3
+# Sampled documents per dataset (absent: every document). The full-scale design is {"fiqa": 12000}, GPL_LABELS ("ensemble",
+# "gte"), GPL_EPOCHS 2, GPL_SEEDS K1_SEEDS[:3]: a later run only changes these constants (GPL_CUTS records why they differ).
+GPL_DOCS = {"fiqa": 4000}
+GPL_NEG, GPL_NEG_DEPTH = 2, 50  # negatives drawn from the base dense top-GPL_NEG_DEPTH, source document excluded
+GPL_SEED = 0
+GPL_LABELS = ("ensemble",)
+GPL_LRS = (1e-5, 2e-5)
+GPL_EPOCHS = 1  # dev evaluated every half epoch
+GPL_TAU = 0.05  # student score = cosine / GPL_TAU (BT_TAU), so a cosine margin lives on the scale of the std-scaled teacher margins
+GPL_SEEDS = K1_SEEDS[:2]
+GPL_VRAM_GB = 13  # D22 dropped the 2 GB premise: no gradient checkpointing in gpl-train
+# questions per forward/backward inside a batch (gradients accumulated, same batch-mean gradient): a 32-question step without
+# checkpointing measured ~0.38 GB per question on CPU (fp32, 256-token documents), ~12 GB at 32, too close to the cap
+GPL_MICRO = 16
+GPL_CUTS = {  # written to settings.cuts of both JSONs
+    "fiqa_documents": "4,000 sampled instead of 12,000: 12,000 puts gpl-train at ~4.5 h of T4, over the 3 h kaggle_run budget",
+    "epochs": "max 1 instead of 2 (read at 0.5 and 1.0): 2 epochs add ~1.4 h to gpl-train",
+    "labels": "ensemble only, the gte-only label variant dropped: ~1.1 h more at seed 0",
+    "seeds": "2 seeds at the pick (K1_SEEDS[:2]) instead of 3: the third adds ~0.45 h",
+    "budget": "each Kaggle run planned at <= 2.75 h of the 3 h BUDGET_S (T4 rates of runs/label_train_*.json, runs/both_towers.json)"}
+GPL_SMOKE = {"docs": 20, "q_per_doc": 1, "corpus": 300, "batch": 1, "rerank_per_half": 1}
+
+
+def gpl_dedupe(rows, banned):
+    """rows [(doc id, generated text)] in generation order -> (kept rows, counts). Dropped in this order: empty texts, texts
+    equal (data._norm: stripped, lower case) to a banned text (the dev and test question texts), repeats of a kept text
+    (same or another document: the first one kept wins)."""
+    from moe_lora.data import _norm
+
+    seen, kept, c = set(), [], {"generated": len(rows), "empty": 0, "dev_test_text": 0, "duplicate": 0}
+    for doc, q in rows:
+        k = _norm(q)
+        why = "empty" if not k else "dev_test_text" if k in banned else "duplicate" if k in seen else None
+        if why:
+            c[why] += 1
+            continue
+        seen.add(k)
+        kept.append((doc, q.strip()))
+    c["kept"] = len(kept)
+    return kept, c
+
+
+def gpl_margins(pos, neg, label):
+    """MarginMSE targets. pos {teacher: [n]} scores of (question, its source document), neg {teacher: [n, k]} scores of
+    (question, negative j). Per teacher, margin = pos - neg divided by its population std over all n x k entries (the
+    whole training set); label "ensemble": mean of the scaled margins over the teachers, else that teacher's scaled margin.
+    Returns ([n, k] numpy, {teacher: std})."""
+    import numpy as np
+
+    m = {t: np.asarray(pos[t], np.float64)[:, None] - np.asarray(neg[t], np.float64) for t in pos}
+    sd = {t: float(v.std()) for t, v in m.items()}
+    ts = list(m) if label == "ensemble" else [label]
+    return sum(m[t] / sd[t] for t in ts) / len(ts), sd
+
+
+def margin_mse(q, p, n, target, tau=GPL_TAU):
+    """MarginMSE (Hofstätter et al., 2010.02666; GPL's loss): mean over rows of ((q.p - q.n) / tau - target)^2, with q, p, n
+    unit rows (torch), so q.p is the cosine."""
+    import torch.nn.functional as F
+
+    return F.mse_loss(((q * p).sum(-1) - (q * n).sum(-1)) / tau, target)
+
+
+def _gpl_file(name, smoke):
+    """cache/ file of one dataset's generated questions and negatives, keyed by everything that changes them."""
+    from moe_lora.data import REVISIONS
+    from moe_lora.index import DENSE_REVISION
+
+    cfg = [GPL_GEN_REVISION, GPL_TOKENIZER_REVISION, GPL_GEN_ARGS, GPL_GEN_INPUT, GPL_GEN_BATCH, GPL_NEG, GPL_NEG_DEPTH, DENSE_REVISION,
+           REVISIONS[name], GPL_SMOKE if smoke else [GPL_Q_PER_DOC, GPL_DOCS.get(name)], "neg_text_differs"]
+    key = hashlib.sha1(json.dumps(cfg).encode()).hexdigest()[:12]
+    return os.path.join("cache", f"gpl__{GPL_GEN_REVISION[:12]}__seed{GPL_SEED}__{name}__{key}{'_smoke' if smoke else ''}.json")
+
+
+def _gpl_smoke_teachers():
+    """--smoke: teacher scores go to cache/smoke/ (never the real sqlite files), and without CUDA the cross-encoders run on
+    the CPU (teacher.score_pairs pins cuda)."""
+    import sentence_transformers
+
+    from moe_lora import teacher
+    from moe_lora.evaluate import DEVICE
+
+    teacher.CACHE = os.path.join("cache", "smoke")
+    if DEVICE == "cpu":
+        ce = sentence_transformers.CrossEncoder
+        # ponytail: patched at the import score_pairs does; smoke only
+        sentence_transformers.CrossEncoder = lambda *a, device=None, **k: ce(*a, device="cpu", **k)
+
+
+def _gpl_generate(docs, n):
+    """n questions per document (GPL_GEN_ARGS sampling, torch seeded with GPL_SEED), longest documents first in batches of
+    GPL_GEN_BATCH. fp16 on the GPU: transformers keeps T5's feed-forward output layer (wo) in fp32, the known fp16
+    overflow spot. Returns [[n texts] per document] in input order."""
+    import torch
+    from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
+
+    from moe_lora.evaluate import DEVICE
+
+    tok = AutoTokenizer.from_pretrained(GPL_TOKENIZER, revision=GPL_TOKENIZER_REVISION)
+    model = AutoModelForSeq2SeqLM.from_pretrained(GPL_GEN, revision=GPL_GEN_REVISION,
+                                                  dtype=torch.float16 if DEVICE == "cuda" else torch.float32).to(DEVICE).eval()
+    torch.manual_seed(GPL_SEED)
+    order, out = sorted(range(len(docs)), key=lambda i: -len(docs[i])), [None] * len(docs)
+    for b in range(0, len(order), GPL_GEN_BATCH):
+        idx = order[b:b + GPL_GEN_BATCH]
+        x = tok([docs[i] for i in idx], padding=True, truncation=True, max_length=GPL_GEN_INPUT, return_tensors="pt").to(DEVICE)
+        with torch.no_grad():
+            t = tok.batch_decode(model.generate(**x, **GPL_GEN_ARGS, num_return_sequences=n), skip_special_tokens=True)
+        for j, i in enumerate(idx):
+            out[i] = t[j * n:(j + 1) * n]
+    return out
+
+
+def gpl_data(smoke=False):
+    """Block L2, data (label-free: the dev and test question texts are read only to drop generated copies of them). Per
+    dataset: GPL_Q_PER_DOC questions sampled per document (every NFCorpus and SciFact document, GPL_DOCS["fiqa"] FiQA documents
+    drawn with GPL_SEED), deduplicated; GPL_NEG negatives per question drawn from its base bge-small dense top-GPL_NEG_DEPTH
+    (cached document embeddings), source document excluded; gte and granite scores of (question, source) and (question,
+    negative) through teacher.score_pairs (sqlite cache, commits every CHUNK pairs: a stopped run resumes). Questions and
+    negatives are written to cache/ (_gpl_file) before any scoring, and reused by the next run. smoke: GPL_SMOKE (20
+    documents, 1 question each, negatives from a 300-document subsample, teacher scores in cache/smoke/, CPU if no CUDA),
+    output in cache/gpl_data_smoke.json."""
+    cap_vram(gb=GPL_VRAM_GB)
+    import gc
+    import random
+
+    import torch
+    from sentence_transformers import SentenceTransformer
+
+    from moe_lora.data import DATASETS, _norm, check_leakage, load
+    from moe_lora.evaluate import DEVICE
+    from moe_lora.index import DENSE_BATCH, DENSE_MODEL, DENSE_QUERY_PROMPT, DENSE_REVISION, MAX_LENGTH, doc_embeddings, search
+    from moe_lora.teacher import CHUNK, ENSEMBLE, TEACHERS, score_pairs
+
+    if smoke:
+        _gpl_smoke_teachers()
+    q_per_doc = GPL_SMOKE["q_per_doc"] if smoke else GPL_Q_PER_DOC
+    path = "cache/gpl_data_smoke.json" if smoke else "runs/gpl_data.json"  # smoke numbers never reach runs/
+    start = time.time()
+    out = {"git_commit": _git("rev-parse", "HEAD"), "git_dirty": bool(_git("status", "--porcelain", "-uall", "--", ".", ":!runs")),
+           "breaks_premise": GPL_BREAKS, "smoke": smoke, "device": DEVICE,
+           "settings": {"generator": f"{GPL_GEN} at {GPL_GEN_REVISION} (no licence on the model card; MS MARCO fine-tune), tokenizer "
+                        f"{GPL_TOKENIZER} at {GPL_TOKENIZER_REVISION} (identical spiece.model), {GPL_GEN_ARGS}, input truncated to "
+                        f"{GPL_GEN_INPUT} tokens, batches of {GPL_GEN_BATCH} documents longest first, torch seed {GPL_SEED}, fp16 weights "
+                        "on CUDA (T5 wo kept fp32 by transformers), fp32 on CPU",
+                        "documents": GPL_SMOKE if smoke else {"queries_per_doc": GPL_Q_PER_DOC, "sampled": GPL_DOCS, "rest": "all",
+                                                              "sample": f"random.Random({GPL_SEED}).sample, sorted"},
+                        "dedupe": "gpl_dedupe: empty, equal (stripped, lower case) to a dev or test question text of any of the three "
+                        "datasets, repeat of a kept text; first kept wins",
+                        "negatives": f"{GPL_NEG} per question, random.Random({GPL_SEED}).sample of the base {DENSE_MODEL} dense top-"
+                        f"{GPL_NEG_DEPTH} (cached document embeddings, query prompt as index.dense) without the source document and "
+                        "without any document whose text equals the source's",
+                        "labels": f"teacher.score_pairs (fp32, as registered) of (question, source) and (question, negative) for {ENSEMBLE}, "
+                        f"tag <dataset>-gpl; sqlite commits every {CHUNK} pairs", "qrels": "never read", "paid_calls": "none",
+                        "cuts": GPL_CUTS},
+           "teacher_config": {m: TEACHERS[m] for m in ENSEMBLE},
+           "files": {}, "counts": {}, "examples": {}, "teachers": {}, "seconds": {"generation": {}, "negatives": {}, "teacher": {}}}
+    _save(out, path)
+    ds = {}
+    for name in DATASETS:
+        d = ds[name] = load(name)
+        check_leakage(d["queries"], d["qrels"])
+    banned = {_norm(d["queries"][q]) for d in ds.values() for sp in ("dev", "test") for q in d["qrels"][sp]}
+    out["seconds"]["load"] = time.time() - start
+
+    rows, qenc = {}, None
+    for name, d in ds.items():
+        f = out["files"][name] = _gpl_file(name, smoke)
+        if os.path.exists(f):
+            with open(f) as fh:
+                j = json.load(fh)
+            rows[name], out["counts"][name] = j["rows"], {**j["counts"], "reused_file": True}
+            out["seconds"]["generation"][name], out["seconds"]["negatives"][name] = j["seconds"]["generation"], j["seconds"]["negatives"]
+            out["examples"][name] = j["examples"]
+            print(name, "reusing", f, flush=True)
+            continue
+        n_docs = GPL_SMOKE["docs"] if smoke else GPL_DOCS.get(name)
+        src = sorted(random.Random(GPL_SEED).sample(range(len(d["docs"])), n_docs)) if n_docs else list(range(len(d["docs"])))
+        t = time.time()
+        gen = _gpl_generate([d["docs"][i] for i in src], q_per_doc)
+        out["seconds"]["generation"][name] = {"seconds": time.time() - t, "documents": len(src), "documents_per_second": len(src) / (time.time() - t)}
+        kept, counts = gpl_dedupe([(d["doc_ids"][i], q) for i, qs in zip(src, gen) for q in qs], banned)
+        gc.collect()
+        torch.cuda.empty_cache()
+        t = time.time()
+        if smoke:  # negatives from a corpus subsample: the source documents and the first others
+            other = [i for i in range(GPL_SMOKE["corpus"]) if i not in src][:GPL_SMOKE["corpus"] - len(src)]
+            sub = sorted([*src, *other])
+        else:
+            sub = list(range(len(d["docs"])))
+        D = doc_embeddings(DENSE_MODEL, DENSE_REVISION, name, [d["docs"][i] for i in sub], cache=not smoke)
+        if qenc is None:
+            qenc = SentenceTransformer(DENSE_MODEL, revision=DENSE_REVISION, device=DEVICE)
+            qenc.max_seq_length = MAX_LENGTH
+        Q = qenc.encode([q for _, q in kept], prompt=DENSE_QUERY_PROMPT, batch_size=DENSE_BATCH, normalize_embeddings=True, convert_to_numpy=True)
+        rng, rows[name], text_of = random.Random(GPL_SEED), [], dict(zip(d["doc_ids"], d["docs"]))
+        # a negative must differ from the source in id and in text (corpora hold duplicate documents); searched 2 x deeper
+        # so that GPL_NEG_DEPTH candidates remain after dropping copies
+        for (doc, q), r in zip(kept, search(Q, D, 2 * GPL_NEG_DEPTH)):  # each dict in descending score order
+            cand = [x for x in (d["doc_ids"][sub[i]] for i in r) if x != doc and text_of[x] != text_of[doc]][:GPL_NEG_DEPTH]
+            rows[name].append({"doc": doc, "q": q, "neg": rng.sample(cand, GPL_NEG)})
+        del D, Q
+        out["seconds"]["negatives"][name] = time.time() - t
+        out["counts"][name] = counts
+        out["examples"][name] = [r["q"] for r in rows[name][:6]]
+        with open(f + ".tmp", "w") as fh:
+            json.dump({"settings": out["settings"], "device": DEVICE, "counts": counts, "examples": out["examples"][name],
+                       "seconds": {"generation": out["seconds"]["generation"][name], "negatives": out["seconds"]["negatives"][name]},
+                       "rows": rows[name]}, fh)
+        os.replace(f + ".tmp", f)
+        _save(out, path)
+        print(name, counts, out["seconds"]["generation"][name], flush=True)
+    qenc = None
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    for t, m in zip(["gte", "granite"], ENSEMBLE):  # one teacher at a time, as label-train
+        for name, d in ds.items():
+            text = dict(zip(d["doc_ids"], d["docs"]))
+            pairs = [(r["q"], text[doc]) for r in rows[name] for doc in [r["doc"], *r["neg"]]]
+            t0 = time.time()
+            _, st = score_pairs(m, pairs, f"{name}-gpl", strict=False)
+            out["teachers"].setdefault(t, {"model": m})[name] = {**st, "pairs": len(pairs), "wall_seconds": time.time() - t0,
+                                                                 "pairs_per_second": st["scored"] / st["seconds"] if st["seconds"] else None}
+            out["seconds"]["teacher"][f"{t} {name}"] = time.time() - t0
+            _save(out, path)
+            print(t, name, out["teachers"][t][name], flush=True)
+    out["seconds"]["total"] = time.time() - start
+    out["versions"] = {lib: version(lib) for lib in LIBS}
+    _save(out, path)
+    print(f"peak VRAM {out['peak_vram_gb']:.2f} GB, peak RAM {out['peak_ram_gb']:.2f} GB, {out['seconds']['total'] / 60:.1f} min")
+
+
+def gpl_train(smoke=False):
+    """Block L2, training (label-free: no qrels in training; dev labels only to pick on select and report on report; test
+    never read). bge-small both towers (full fine-tune, shared weights, as both_towers) on the gpl-data questions with
+    MarginMSE (margin_mse) on the teacher margins (gpl_margins, label source a grid dimension), batch BATCH questions of one
+    dataset, each with its source document and one of its GPL_NEG negatives drawn per epoch; training documents at
+    BT_DOC_LEN tokens; dev evaluated every half epoch with the corpus re-encoded (_grid_seeds: two_way pick at seed 0, then
+    GPL_SEEDS at the pick). Then hybrid (alpha per dataset on one half, reported on the other) vs base both ways, and the
+    GPL hybrid top-50 of every seed reranked by rerank_dev's fuse_gte (beta per dataset on one half; dev (question,
+    candidate) pairs not in the cache are scored by gte), compared on report with runs/rerank_dev.json. smoke: GPL_SMOKE
+    (gpl-data --smoke files, 300-document dev corpora, batch 1, one grid point, one seed, one reranked question per half)."""
+    cap_vram(gb=GPL_VRAM_GB)
+    import random
+    from collections import deque
+    from statistics import mean
+
+    import numpy as np
+    import torch
+    import torch.nn.functional as F
+    from sentence_transformers.util import batch_to_device
+
+    from moe_lora.data import DATASETS, check_leakage, dev_halves, load
+    from moe_lora.evaluate import DEVICE
+    from moe_lora.experts import BATCH, WARMUP, embed, student
+    from moe_lora.index import ALPHAS, DENSE_BATCH, DENSE_MODEL, DENSE_QUERY_PROMPT, DENSE_REVISION, MAX_LENGTH, bm25, cache_path
+    from moe_lora.teacher import CANDIDATES, ENSEMBLE, MISSING_MAX, TEACHERS, score_pairs
+
+    if smoke:
+        _gpl_smoke_teachers()
+    tnames = dict(zip(["gte", "granite"], ENSEMBLE))
+    grid =[{"label": lab, "lr": lr} for lab in GPL_LABELS for lr in GPL_LRS][:1 if smoke else None]
+    seeds = K1_SEEDS[:1] if smoke else GPL_SEEDS
+    batch = GPL_SMOKE["batch"] if smoke else BATCH
+    path = "cache/gpl_train_smoke.json" if smoke else "runs/gpl_train.json"  # smoke numbers never reach runs/
+    start = t0 = time.time()
+    out = _control_out(GPL_BREAKS, {
+        "data": "gpl-data files (_gpl_file); teacher scores read strictly from the sqlite caches (a row with a missing pair is "
+        f"dropped, more than {MISSING_MAX} missing raises)",
+        "model": f"{DENSE_MODEL} full fine-tune (both towers, shared weights, no LoRA), fp32, no gradient checkpointing (VRAM cap "
+        f"{GPL_VRAM_GB} GB, D22), backbone dropout on; each batch run as forward/backward passes of {GPL_MICRO} questions with "
+        "gradients accumulated (the batch-mean MarginMSE gradient: the loss has no in-batch term)",
+        "loss": f"margin_mse: ((cos(q, source) - cos(q, negative)) / {GPL_TAU} - target)^2; target = gpl_margins(label): per teacher "
+        "margin = score(q, source) - score(q, negative) over its population std on the whole training set (three datasets "
+        "pooled); ensemble = mean of gte and granite scaled margins", "labels_grid": list(GPL_LABELS),
+        "optimizer": f"AdamW, weight decay 0, linear warmup over {WARMUP} of the first epoch, then constant; batch {batch} questions "
+        f"of one dataset, batch order shuffled per epoch; one of the {GPL_NEG} negatives drawn per question per epoch",
+        "doc_length": f"training documents truncated to {BT_DOC_LEN} tokens; evaluation at {MAX_LENGTH}",
+        "evaluation": "every half epoch, corpus re-encoded with the current model (no cache written), dense top-1000",
+        "hybrid": "convex(dense top-1000, BM25 top-1000, alpha), alpha per dataset and per model (base, each seed) = best mean "
+        "nDCG@10 on one half over index.ALPHAS (first wins ties), reported on the other half; seed mean per query",
+        "rerank": f"the base hybrid and each seed's GPL hybrid (alpha on select) top-{CANDIDATES} of every dev question, through the "
+        "same loop: gte scores (dev pairs missing from the cache scored with strict=False, tag <dataset>-gpl-dev, and WRITTEN TO "
+        "THE REAL gte sqlite cache), rerank_dev fuse_order, beta in RR_BETAS per dataset and model on one half (first wins "
+        "ties). Primary reference: base hybrid + fuse_gte of this run (every pair scored). Secondary: runs/rerank_dev.json "
+        "per_query fuse_gte, which dropped uncached pairs (1,901 NFCorpus / 414 SciFact dev pairs) and so is not like-for-like",
+        "directions": "only select->report is clean for the hybrid and fuse comparisons unless same_pick_both_ways is true: "
+        "report->select reuses the (config, epoch) and the seeds picked on select",
+        "resume": "after the seeds, the base and seed (query, document) embeddings and this JSON are saved to cache/"
+        "gpl_train_emb__<key> (key: commit, training config, gpl-data file hashes); a re-run with them present skips training",
+        "test": "never read", "paid_calls": "none", "cuts": GPL_CUTS})
+    out.update(smoke=smoke, grid_space=grid, epochs_max=GPL_EPOCHS, seeds=seeds, batch=batch, data={}, checks={},
+               teacher_config={m: TEACHERS[m] for m in ENSEMBLE})
+    data, ev_sets, halves = {}, {}, {}
+    raw = {t: {"pos": [], "neg": []} for t in tnames}
+    for name in DATASETS:
+        d = load(name)
+        check_leakage(d["queries"], d["qrels"])
+        f = _gpl_file(name, smoke)
+        if not os.path.exists(f):
+            raise FileNotFoundError(f"{f}: run `run.py gpl-data{' --smoke' if smoke else ''}` first")
+        with open(f) as fh:
+            rows = json.load(fh)["rows"]
+        text, pos = dict(zip(d["doc_ids"], d["docs"])), {doc: i for i, doc in enumerate(d["doc_ids"])}
+        pairs = [(r["q"], text[doc]) for r in rows for doc in [r["doc"], *r["neg"]]]
+        sc = {t: score_pairs(m, pairs, f"{name}-gpl")[0].reshape(len(rows), 1 + GPL_NEG) for t, m in tnames.items()}
+        ok = np.logical_and.reduce([np.isfinite(v).all(1) for v in sc.values()])  # strict reads: NaN = pair not in the cache
+        rows = [r for r, k in zip(rows, ok) if k]
+        data[name] = {"q": [r["q"] for r in rows], "pos": torch.tensor([pos[r["doc"]] for r in rows]),
+                      "neg": torch.tensor([[pos[x] for x in r["neg"]] for r in rows]), "docs": d["docs"], "m": {}}
+        for t in tnames:
+            raw[t]["pos"].append(sc[t][ok, 0])
+            raw[t]["neg"].append(sc[t][ok, 1:])
+        out["data"][name] = {"file": f, "sha256": _sha256(f), "questions": len(rows), "dropped_missing_pairs": int((~ok).sum())}
+        dev = list(d["qrels"]["dev"])
+        keep = list(range(len(d["docs"])))
+        if smoke:  # as both_towers: dev-relevant documents first
+            dev_rel = {pos[doc] for q in dev for doc in d["qrels"]["dev"][q] if doc in pos}
+            n = GPL_SMOKE["corpus"]
+            keep = sorted(sorted(dev_rel)[:n] + [i for i in keep if i not in dev_rel][:max(0, n - len(dev_rel))])
+        dev_texts = [d["queries"][q] for q in dev]
+        ev_sets[name] = {"docs": [d["docs"][i] for i in keep], "doc_ids": [d["doc_ids"][i] for i in keep], "dev_qids": dev,
+                         "dev_texts": dev_texts, "dev_qrels": d["qrels"]["dev"], "bm25": bm25([d["docs"][i] for i in keep], dev_texts),
+                         "cache": None if smoke else cache_path(DENSE_MODEL, DENSE_REVISION, name, d["docs"], "npy")}
+        halves[name] = dev_halves(name, dev)
+        out["queries_train"][name], out["halves"][name] = len(rows), {h: len(q) for h, q in halves[name].items()}
+        print(name, "ready", len(rows), "questions,", len(keep), "documents", flush=True)
+    del d, text
+    cut = np.cumsum([len(data[n]["q"]) for n in DATASETS])[:-1]
+    P, N = {t: np.concatenate(v["pos"]) for t, v in raw.items()}, {t: np.concatenate(v["neg"]) for t, v in raw.items()}
+    for lab in dict.fromkeys(c["label"] for c in grid):
+        m, out["teacher_margin_std"] = gpl_margins(P, N, lab)
+        for n, part in zip(DATASETS, np.split(m, cut)):
+            data[n]["m"][lab] = torch.tensor(part, dtype=torch.float32)
+            out["data"][n].setdefault("target_mean_std", {})[lab] = [float(part.mean()), float(part.std())]
+    mg = {t: (P[t][:, None] - N[t]).ravel() for t in tnames}
+    out["checks"]["teacher_margin_pearson_gte_granite"] = float(np.corrcoef(mg["gte"], mg["granite"])[0, 1]) if len(mg["gte"]) > 1 else None
+    del raw, P, N, mg
+    out["seconds"]["prepare"] = time.time() - t0
+    _save(out, path)
+
+    make = lambda seed: student(seed, lora=None)
+
+    def fit(model, cfg, n_epochs):  # yields (epoch, mean loss) at every half epoch, stops after n_epochs (a multiple of 0.5)
+        opt = torch.optim.AdamW(model.parameters(), lr=cfg["lr"], weight_decay=0.0)
+        warm = max(1, math.ceil(WARMUP * sum(math.ceil(len(s["q"]) / batch) for s in data.values())))
+        step, half, total, k = 0, 0, 0.0, 0
+        for _ in range(math.ceil(n_epochs)):
+            batches = [(n, b) for n, s in data.items() for b in torch.randperm(len(s["q"])).split(batch)]
+            random.shuffle(batches)
+            assert len(batches) >= 2, "half-epoch evaluation needs two batches"
+            model.train()
+            for i, (n, b) in enumerate(batches, 1):
+                step += 1
+                for g in opt.param_groups:
+                    g["lr"] = cfg["lr"] * min(1.0, step / warm)
+                s = data[n]
+                j = torch.randint(GPL_NEG, (len(b),))
+                opt.zero_grad()
+                loss = 0.0
+                # MarginMSE has no in-batch term: GPL_MICRO questions per backward, accumulated, give the batch-mean gradient
+                for bb, jj in zip(b.split(GPL_MICRO), j.split(GPL_MICRO)):
+                    cols = torch.cat([s["pos"][bb], s["neg"][bb, jj]]).tolist()
+                    q = embed(model, [s["q"][x] for x in bb.tolist()])
+                    model.max_seq_length = BT_DOC_LEN
+                    D = F.normalize(model(batch_to_device(model.preprocess([s["docs"][x] for x in cols]), DEVICE))["sentence_embedding"], dim=-1)
+                    model.max_seq_length = MAX_LENGTH
+                    part = margin_mse(q, D[:len(bb)], D[len(bb):], s["m"][cfg["label"]][bb, jj].to(DEVICE)) * len(bb) / len(b)
+                    part.backward()
+                    loss += part.item()
+                opt.step()
+                total, k = total + loss, k + 1
+                if i in (len(batches) // 2, len(batches)):
+                    half += 1
+                    yield half / 2, total / k
+                    total, k = 0.0, 0
+                    if half >= round(2 * n_epochs):
+                        return
+                    model.train()  # the dev evaluation left it in eval mode
+
+    stash = deque(maxlen=len(seeds))  # (query, document) embeddings of the last evaluations: the seeds at the end
+
+    def evalpq(model):
+        model.eval()
+        res, emb = {}, {}
+        for n, s in ev_sets.items():
+            t = time.time()
+            docs = model.encode(s["docs"], batch_size=DENSE_BATCH, normalize_embeddings=True, convert_to_numpy=True)
+            out["seconds"].setdefault("reencode", []).append({"dataset": n, "docs": len(s["docs"]), "seconds": time.time() - t})
+            q = model.encode(s["dev_texts"], prompt=DENSE_QUERY_PROMPT, batch_size=DENSE_BATCH, normalize_embeddings=True, convert_to_numpy=True)
+            res[n] = sweep(q, s["bm25"], s["dev_qids"], {"docs": docs, "doc_ids": s["doc_ids"]}, s["dev_qrels"], alphas=[], dense=True)["dense"]
+            emb[n] = (q, docs)
+            if s["cache"] is not None and n not in out["checks"]:  # the first evaluation is base: it must match the cached index
+                out["checks"][n] = {"base_vs_cache_max_abs_diff": float(np.abs(docs - np.load(s["cache"])).max())}
+        stash.append(emb)
+        return res
+
+    # resume point: a budget stop after the seeds (hybrid, rerank) does not retrain
+    key = hashlib.sha1(json.dumps([out["git_commit"], grid, GPL_EPOCHS, seeds, batch, GPL_MICRO, GPL_TAU, BT_DOC_LEN,
+                                   {n: out["data"][n]["sha256"] for n in DATASETS}, smoke]).encode()).hexdigest()[:12]
+    saved = os.path.join("cache", f"gpl_train_emb__{key}{'_smoke' if smoke else ''}")
+    if os.path.exists(saved + ".json") and os.path.exists(saved + ".npz"):
+        with open(saved + ".json") as fh:
+            out.update({k: v for k, v in json.load(fh).items() if k not in ("git_commit", "git_dirty", "settings")})
+        z = np.load(saved + ".npz")
+        unpack = lambda tag: {n: (z[f"{tag}|{n}|q"], z[f"{tag}|{n}|docs"]) for n in DATASETS}
+        base_emb, seed_emb = unpack("base"), [unpack(f"seed{s}") for s in seeds]
+        out["settings"]["resumed"] = saved
+        print("resumed from", saved, flush=True)
+    else:
+        base = evalpq(make(0))
+        base_emb = stash[-1]
+        _grid_seeds(out, path, grid, GPL_EPOCHS, make, fit, evalpq, halves, base, seeds)
+        seed_emb = list(stash)
+        stash.clear()
+        out["settings"]["resumed"] = False
+        np.savez(saved + ".tmp.npz", **{f"{tag}|{n}|{w}": a for tag, emb in [("base", base_emb), *zip((f"seed{s}" for s in seeds), seed_emb)]
+                                        for n, qd in emb.items() for w, a in zip(("q", "docs"), qd)})
+        os.replace(saved + ".tmp.npz", saved + ".npz")
+        with open(saved + ".json", "w") as fh:  # written last: its presence means the .npz is complete
+            json.dump(out, fh)
+    out["resume_file"] = saved
+    _save(out, path)
+
+    # hybrid, both directions: alpha picked per dataset on one half, reported on the other
+    t0 = time.time()
+    m100 = lambda pq, ids: 100 * mean(pq[x] for x in ids)
+    hyb = lambda emb: {n: sweep(q, ev_sets[n]["bm25"], ev_sets[n]["dev_qids"], {"docs": D, "doc_ids": ev_sets[n]["doc_ids"]},
+                                ev_sets[n]["dev_qrels"]) for n, (q, D) in emb.items()}
+    pick_a = lambda sw, n, h: max(ALPHAS, key=lambda a: m100(sw[n][a], halves[n][h]))  # first wins ties
+    at = lambda sw, h: {n: sw[n][pick_a(sw, n, h)] for n in DATASETS}
+    sw_base, sw_seeds = hyb(base_emb), [hyb(e) for e in seed_emb]
+    out["hybrid"] = {"alpha": {h: {"base": {n: pick_a(sw_base, n, h) for n in DATASETS},
+                                   "seeds": [{n: pick_a(sw, n, h) for n in DATASETS} for sw in sw_seeds]} for h in ["select", "report"]}}
+    hyb_pq = {}
+    for on, rep in [("select", "report"), ("report", "select")]:
+        b, g = at(sw_base, on), [at(sw, on) for sw in sw_seeds]
+        hyb_pq[on] = {n: {x: mean(p[n][x] for p in g) for x in b[n]} for n in DATASETS}
+        out["hybrid"][f"{on}->{rep}"] = two_way({"gpl": hyb_pq[on]}, halves, ref=b)[f"{on}->{rep}"]
+        out["hybrid"].setdefault("base_alpha_on", {})[on] = b
+    _print_two_way("hybrid seed mean", {k: out["hybrid"][k] for k in ["select->report", "report->select"]})
+    out["seconds"]["hybrid"] = time.time() - t0
+    _save(out, path)
+
+    # rerank the GPL hybrid top-50 with gte, fused as rerank_dev's fuse_gte
+    t0 = time.time()
+    rows = {n: list(range(len(s["dev_qids"]))) for n, s in ev_sets.items()}
+    if smoke:
+        k = GPL_SMOKE["rerank_per_half"]
+        rows = {n: sorted(ev_sets[n]["dev_qids"].index(q) for h in halves[n].values() for q in h[:k]) for n in DATASETS}
+    rr_halves = {n: {h: [q for q in ids if q in {ev_sets[n]["dev_qids"][r] for r in rows[n]}] for h, ids in halves[n].items()} for n in DATASETS}
+    fused = {h: [] for h in ["select", "report"]}  # per model {n: {qid: nDCG@10}} at the beta picked on h; [0] = base
+    out["rerank"] = {"beta": {h: [] for h in fused}, "teacher": {}, "check_beta0_vs_hybrid_max_abs_diff": [], "models": []}
+    for tag, emb, sw in [("base", base_emb, sw_base), *zip((f"seed{s}" for s in seeds), seed_emb, sw_seeds)]:
+        curves = {}
+        for n, (q, D) in emb.items():
+            s, r = ev_sets[n], rows[n]
+            qids, text = [s["dev_qids"][x] for x in r], dict(zip(s["doc_ids"], s["docs"]))
+            ids, fs = first_stage_top(q[r], [s["bm25"][x] for x in r], {"docs": D, "doc_ids": s["doc_ids"]}, pick_a(sw, n, "select"), CANDIDATES)
+            T, st = score_pairs(tnames["gte"], [(s["dev_texts"][x], text[doc]) for x, li in zip(r, ids) for doc in li], f"{n}-gpl-dev", strict=False)
+            out["rerank"]["teacher"][f"{tag} {n}"] = st
+            T = T.reshape(len(r), CANDIDATES)
+            qr = {x: s["dev_qrels"][x] for x in qids}
+            curves[n] = {b: ndcg10(qr, {x: {li[j]: float(CANDIDATES - p) for p, j in enumerate(o)} for x, li, o in zip(qids, ids, fuse_order(fs, T, b))})[1]
+                         for b in RR_BETAS}
+            out["rerank"]["check_beta0_vs_hybrid_max_abs_diff"].append(max(abs(curves[n][0.0][x] - sw[n][pick_a(sw, n, "select")][x]) for x in qids))
+        out["rerank"]["models"].append(tag)
+        for h in fused:
+            beta = {n: max(RR_BETAS, key=lambda b: m100(curves[n][b], rr_halves[n][h])) for n in DATASETS}  # first wins ties
+            out["rerank"]["beta"][h].append(beta)
+            fused[h].append({n: curves[n][beta[n]] for n in DATASETS})
+        _save(out, path)
+    base_fq = {h: v[0] for h, v in fused.items()}
+    fq = {h: {n: {x: mean(p[n][x] for p in v[1:]) for x in v[1][n]} for n in DATASETS} for h, v in fused.items()}
+    out["rerank"]["vs_base_fuse_gte"] = {"select->report": two_way({"gpl_fuse_gte": fq["select"]}, rr_halves, ref=base_fq["select"])["select->report"],
+                                         "report->select": two_way({"gpl_fuse_gte": fq["report"]}, rr_halves, ref=base_fq["report"])["report->select"]}
+    _print_two_way("gpl + fuse_gte vs base hybrid + fuse_gte (this run, primary)", out["rerank"]["vs_base_fuse_gte"])
+    try:
+        with open("runs/rerank_dev.json") as fh:
+            rr = json.load(fh)["per_query"]
+        refs = {"fuse_gte": (rr["dev"]["fuse_gte"], rr["dev_beta_on_report"]["fuse_gte"]), "hybrid": (rr["dev"]["hybrid"], rr["dev"]["hybrid"])}
+        # secondary: rerank_dev dropped the pairs it had no cached score for, so its fuse_gte is not like-for-like
+        out["rerank"]["vs_rerank_dev"] = {a: {"select->report": two_way({"gpl_fuse_gte": fq["select"]}, rr_halves, ref=sr)["select->report"],
+                                              "report->select": two_way({"gpl_fuse_gte": fq["report"]}, rr_halves, ref=rs)["report->select"]}
+                                          for a, (sr, rs) in refs.items()}
+        for a, tw in out["rerank"]["vs_rerank_dev"].items():
+            _print_two_way(f"gpl + fuse_gte vs rerank_dev {a}", tw)
+    except (FileNotFoundError, KeyError) as e:
+        out["rerank"]["vs_rerank_dev"] = f"not computed: runs/rerank_dev.json lacks per_query ({e!r}); per-query values are in per_query"
+        print(out["rerank"]["vs_rerank_dev"], flush=True)
+    out["seconds"]["rerank"] = time.time() - t0
+    rnd = lambda p: {n: {x: round(float(v), 6) for x, v in by.items()} for n, by in p.items()}
+    out["per_query"] = {"hybrid_base": {h: rnd(at(sw_base, h)) for h in ["select", "report"]},
+                        "hybrid_gpl_seed_mean": {h: rnd(v) for h, v in hyb_pq.items()},
+                        "fuse_gte_gpl_seed_mean": {h: rnd(v) for h, v in fq.items()},
+                        "fuse_gte_base": {h: rnd(v) for h, v in base_fq.items()}}
+    out["seconds"]["total"] = time.time() - start
+    out["versions"] = {lib: version(lib) for lib in LIBS}
+    _save(out, path)
+    print(f"peak VRAM {out['peak_vram_gb']:.2f} GB, peak RAM {out['peak_ram_gb']:.2f} GB, {out['seconds']['total'] / 60:.1f} min")
+
+
 def _git(*args):
     return subprocess.run(["git", *args], capture_output=True, text=True).stdout.strip()
 
@@ -3601,14 +4518,15 @@ if __name__ == "__main__":
     parser.add_argument("command", choices=["baselines", "teacher-dev", "label-train", "lora-k1", "drift", "fusion-dev", "lora-3b",
                                             "memory-moe", "free-ceiling", "fit-diag", "query-baselines", "twostage-scaled", "cpu-timing", "memory-lab",
                                             "lora-supervised", "lora-k1-base", "both-towers", "k1-dropout",
-                                            "output-adapter", "memory-variants", "memory-diagnostics", "rerank-dev"])
+                                            "output-adapter", "memory-variants", "memory-diagnostics", "rerank-dev",
+                                            "label-quality", "label-curve", "gpl-data", "gpl-train"])
     parser.add_argument("--teachers", choices=list(K1_TEACHERS), default="ensemble",
                         help="lora-k1, drift, lora-3b, memory-moe, free-ceiling, fit-diag, twostage-scaled and memory-lab only")
-    parser.add_argument("--smoke", action="store_true", help="lora-k1-base and both-towers only: a crash check on a small subsample")
+    parser.add_argument("--smoke", action="store_true", help="lora-k1-base, both-towers, label-curve, gpl-data and gpl-train only: a crash check on a small subsample")
     parser.add_argument("--balanced", action="store_true", help="output-adapter only: equal batches per dataset, at the existing pick")
     args = parser.parse_args()
-    if args.smoke and args.command not in ["lora-k1-base", "both-towers"]:
-        parser.error("--smoke is for lora-k1-base and both-towers only")
+    if args.smoke and args.command not in ["lora-k1-base", "both-towers", "label-curve", "gpl-data", "gpl-train"]:
+        parser.error("--smoke is for lora-k1-base, both-towers, label-curve, gpl-data and gpl-train only")
     if args.balanced and args.command != "output-adapter":
         parser.error("--balanced is for output-adapter only")
     {"baselines": baselines, "teacher-dev": teacher_dev, "label-train": label_train, "fusion-dev": fusion_dev,
@@ -3619,4 +4537,6 @@ if __name__ == "__main__":
      "lora-supervised": lora_supervised, "lora-k1-base": lambda: lora_k1_base(args.smoke),
      "both-towers": lambda: both_towers(args.smoke), "k1-dropout": k1_dropout,
      "output-adapter": lambda: output_adapter(args.balanced), "memory-variants": memory_variants,
-     "memory-diagnostics": memory_diagnostics, "rerank-dev": rerank_dev}[args.command]()
+     "memory-diagnostics": memory_diagnostics, "rerank-dev": rerank_dev,
+     "label-quality": label_quality, "label-curve": lambda: label_curve(args.smoke),
+     "gpl-data": lambda: gpl_data(args.smoke), "gpl-train": lambda: gpl_train(args.smoke)}[args.command]()

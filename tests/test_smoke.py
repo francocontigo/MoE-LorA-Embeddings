@@ -606,3 +606,92 @@ def test_rerank_fuse_and_cascade():
     assert (half[top] == fused[top]).all() and np.delete(half, top).tolist() == np.delete(first, top).tolist()
     s = uncertainty(fs)
     assert np.allclose(s["margin"], fs[:, 9] - fs[:, 0]) and (s["entropy"] > 0).all() and (s["entropy"] <= np.log(12) + 1e-9).all()
+
+
+def test_label_curve_subsets_and_negatives():
+    import random
+
+    from run import lc_batch, lc_negatives, nested_subsets
+
+    qids = [f"q{i}" for i in range(250)]
+    s = nested_subsets(qids, (0.01, 0.1, 1.0), 0)
+    assert [len(s[p]) for p in (0.01, 0.1, 1.0)] == [2, 25, 250] and sorted(s[1.0]) == sorted(qids)
+    assert s[1.0][:25] == s[0.1] and s[0.1][:2] == s[0.01]  # 1% inside 10% inside 100%
+    assert nested_subsets(list(reversed(qids)), (0.01, 0.1, 1.0), 0) == s  # input order does not matter, the seed does
+    assert nested_subsets(qids, (0.1,), 1)[0.1] != s[0.1]
+    assert nested_subsets(qids[:10], (0.01,), 0)[0.01] != []  # at least one question
+    rel = [{1, 4}, {7}, {2, 9}]
+    cands = [[0, 1, 2, 3, 4, 5], [7, 8, 1, 4], [9, 2]]
+    neg = [lc_negatives(c, r) for c, r in zip(cands, rel)]
+    assert neg == [[0, 2, 3, 5], [8, 1, 4], []]
+    st = {"rel": rel, "pos": [sorted(r) for r in rel], "neg": neg}
+    random.seed(0)
+    for _ in range(50):
+        cols, fn = lc_batch([0, 1, 2], st, 7)
+        assert [c in rel[i] for i, c in enumerate(cols[:3])] == [True] * 3
+        owner = [0] * 4 + [1] * 3  # question 2 has no hard negative; k 7 > pool: all drawn
+        assert len(cols) == 10 and all(c not in rel[i] for i, c in zip(owner, cols[3:]))  # never a relevant hard negative
+        assert sorted(cols[3:7]) == [0, 2, 3, 5]
+        # masked: relevant to the row, not its own positive (e.g. doc 2 is question 0's negative and question 2's relevant)
+        assert fn == [[c != r and j in rel[r] for c, j in enumerate(cols)] for r in range(3)]
+        assert not any(fn[r][r] for r in range(3)) and fn[2][3 + cols[3:7].index(2)]
+
+
+def test_label_metrics_hand_example():
+    from run import label_metrics
+
+    qrels = {"q1": {"a": 2, "b": 0, "c": 1}, "q2": {"x": 0}, "q3": {"y": 1}}
+    order = {"q1": ["b", "a", "d"], "q2": ["x"], "q3": ["y", "z"]}
+    m, nd = label_metrics(order, qrels, ks=(1, 3))
+    assert m["queries"] == 2 and m["no_relevant"] == 1 and set(nd) == {"q1", "q3"}
+    # q1: trec_eval gains are the grades: dcg 2 / log2(3), ideal 2 + 1 / log2(3); q3: relevant first -> 1
+    assert nd["q1"] == pytest.approx((2 / math.log2(3)) / (2 + 1 / math.log2(3))) and nd["q3"] == pytest.approx(1.0)
+    assert m["ndcg10"] == pytest.approx(50 * (nd["q1"] + 1))
+    assert m["p@1"] == m["top1_relevant"] == pytest.approx(50.0)  # q1 top-1 b (grade 0), q3 y
+    assert m["r@1"] == pytest.approx(50.0)  # q1 0 of 2, q3 1 of 1
+    assert m["p@3"] == pytest.approx(50 * (1 / 3 + 1 / 3))  # q3's list has 2 documents, still / k
+    assert m["r@3"] == pytest.approx(50 * (1 / 2 + 1))
+    assert m["pool_recall"] == pytest.approx(50 * (1 / 2 + 1))  # c is outside q1's list
+    tie = label_metrics({"q": ["n", "r"]}, {"q": {"r": 1}})[0]  # rank scores: the list order decides, not doc ids
+    assert tie["top1_relevant"] == 0.0 and tie["ndcg10"] == pytest.approx(100 / math.log2(3))
+
+
+def test_gpl_margins_scaling():
+    import numpy as np
+
+    from run import gpl_margins
+
+    pos = {"gte": [3.0, 1.0], "granite": [10.0, 0.0]}
+    neg = {"gte": [[1.0, 2.0], [0.0, 1.0]], "granite": [[0.0, 20.0], [-10.0, 10.0]]}
+    # raw margins gte [[2, 1], [1, 0]] (std 0.7071), granite [[10, -10], [10, -10]] (std 10)
+    m, sd = gpl_margins(pos, neg, "gte")
+    assert sd["gte"] == pytest.approx(0.5 ** 0.5) and sd["granite"] == pytest.approx(10.0)
+    assert np.allclose(m, np.array([[2, 1], [1, 0]]) / 0.5 ** 0.5)
+    e, _ = gpl_margins(pos, neg, "ensemble")  # mean of the two scaled margins: each teacher weighs the same whatever its logit scale
+    assert np.allclose(e, (np.array([[2, 1], [1, 0]]) / 0.5 ** 0.5 + np.array([[1, -1], [1, -1]])) / 2)
+    big = {t: [10 * x for x in v] for t, v in pos.items()}, {t: [[10 * x for x in r] for r in v] for t, v in neg.items()}
+    assert np.allclose(gpl_margins(*big, "ensemble")[0], e)  # invariant to a teacher's scale
+
+
+def test_gpl_dedupe():
+    from run import gpl_dedupe
+
+    rows = [("d1", "What is X?"), ("d1", "what is x? "), ("d2", "  "), ("d2", "Dev Question"), ("d2", "other"), ("d3", "What is X?")]
+    kept, c = gpl_dedupe(rows, banned={"dev question"})
+    assert kept == [("d1", "What is X?"), ("d2", "other")]
+    assert c == {"generated": 6, "empty": 1, "dev_test_text": 1, "duplicate": 2, "kept": 2}
+
+
+def test_margin_mse_by_hand():
+    from run import margin_mse
+
+    q = torch.tensor([[1.0, 0.0], [0.0, 1.0]])
+    p = torch.tensor([[0.6, 0.8], [0.0, 1.0]])
+    n = torch.tensor([[0.0, 1.0], [1.0, 0.0]])
+    # cosine margins 0.6 - 0 and 1 - 0 -> / 0.05 = 12 and 20; targets 10 and 20 -> mean((2^2 + 0^2)) = 2
+    assert margin_mse(q, p, n, torch.tensor([10.0, 20.0]), tau=0.05).item() == pytest.approx(2.0)
+    # gpl_train's micro-batches: parts weighted by their share of the batch sum to the batch mean
+    q4, p4, n4 = (torch.nn.functional.normalize(torch.randn(5, 3), dim=-1) for _ in range(3))
+    t4 = torch.randn(5)
+    parts = sum(margin_mse(q4[s], p4[s], n4[s], t4[s]) * (s.stop - s.start) / 5 for s in (slice(0, 2), slice(2, 4), slice(4, 5)))
+    assert parts.item() == pytest.approx(margin_mse(q4, p4, n4, t4).item())

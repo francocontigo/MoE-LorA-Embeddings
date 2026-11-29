@@ -15,14 +15,15 @@ CUDA_CONTEXT_GB = 0.25
 GB = 1024**3
 
 
-def cap_vram(device=0):
+def cap_vram(device=0, gb=None):
     """Call first in every entry point. Caps the caching allocator so that allocator plus
-    CUDA context stay within VRAM_LIMIT_GB; going over raises OutOfMemoryError.
-    Covers this process only, not child processes. Without CUDA there is nothing to cap."""
+    CUDA context stay within VRAM_LIMIT_GB (gb: another limit, for runs after D22 lifted the
+    2 GB premise); going over raises OutOfMemoryError. Covers this process only, not child
+    processes. Without CUDA there is nothing to cap."""
     if DEVICE == "cpu":
         return
     total = torch.cuda.get_device_properties(device).total_memory
-    fraction = (VRAM_LIMIT_GB - CUDA_CONTEXT_GB) * GB / total
+    fraction = ((gb or VRAM_LIMIT_GB) - CUDA_CONTEXT_GB) * GB / total
     torch.cuda.set_per_process_memory_fraction(min(1.0, fraction), device)
 
 
