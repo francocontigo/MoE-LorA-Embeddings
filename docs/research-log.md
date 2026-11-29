@@ -36,8 +36,10 @@ Conventions:
 | — | Hybrid alpha sensitivity | none | done: no fair alpha choice gives a hybrid gain | `runs/memory_lab_ensemble.json` `hybrid_alpha` (`4d962d4`), section 5.12 |
 | A7, B1, B3, ext. 3 | Controls for the phase 3 negative (supervised, 110M, both towers, output-space map, balancing, dropout) | none | done: none beats base on `report` | section 5.13 |
 | — | Memory variants (temperature, PCA, gates) | D21-style rule in `settings.rule` | **failed**: path E kept | `runs/memory_variants.json`, section 5.14 |
-| — | Memory diagnostics (LODO, neighbour space, teacher agreement, stability) | same rule | pending | `runs/memory_diagnostics.json`, section 5.15 |
-| — | Premises dropped (D22); teacher at query time, labelling blocks | rules fixed per run | planned | section 10.0 |
+| — | Memory diagnostics (LODO, neighbour space, teacher agreement, stability) | same rule | **failed**: path E kept; the memory is in-domain | `runs/memory_diagnostics.json` (`d5f111b`), section 5.15 |
+| — | Premises dropped (D22) | rules fixed per run | see below | section 10.0 |
+| — | Teacher at query time: re-rank, fusion, cascade | `RR_RULE`: report ≥ +0.5, p < 0.05, LOO CI > 0 | **passed**: `fuse_gte` +5.18 report, +3.32 LOO, candidate for the test | `runs/rerank_dev.json` (`d5f111b`), section 5.16 |
+| L1–L3 | Labelling: pseudo-label quality, GPL, label-efficiency curve | rules fixed per run | in progress | section 10.0 |
 | 5-7 | Reassignment, growth, final test | see plan | 5 and 6 dropped; final test after pre-registration | the plan |
 | ext. 3 | Output-vector adapter for closed API embeddings | none | done (Q-REACT-style low-rank / MLP map): 0.00 vs base | `runs/output_adapter.json`, section 5.13 |
 
@@ -960,8 +962,8 @@ the same family.
 
 ### 5.14 Memory variants
 
-Code at `5cb0c77` with uncommitted changes (`git_dirty` true), result `runs/memory_variants.json`
-(CPU, 0.45 h). Rule written in `settings.rule` before any result: one variant is picked on
+First run at `5cb0c77` with uncommitted changes; rerun clean at `3516983` with the same numbers,
+result `runs/memory_variants.json` (commit `d5f111b`, CPU, 0.45 h). Rule written in `settings.rule` before any result: one variant is picked on
 `select` by hybrid macro at `select` alphas; path M reopens only if its `report` hybrid gain is
 ≥ +0.2 macro AND its LOO hybrid CI is above 0.
 
@@ -982,21 +984,97 @@ Decision (`decision` in the file): report gain < +0.2 and LOO CI not above 0, so
 The variants go to the paper as a robustness table. The top of the `select` ranking is flat (the
 six best are within 0.10 macro), so the pick is close to arbitrary.
 
-### 5.15 Memory diagnostics (pending)
+### 5.15 Memory diagnostics
 
-`run.py memory-diagnostics` (code at `5cb0c77` with uncommitted changes) is running;
-`runs/memory_diagnostics.json` holds only its settings and rule so far. What it will answer:
+Code and result at `3516983` (clean rerun, `git_dirty` false; same numbers as the earlier dirty
+run), result `runs/memory_diagnostics.json` (commit `d5f111b`, CPU, 0.33 h, peak RAM 3.1 GB). Answers
+the external reviewers' questions on where the memory's neighbours come from and how stable its
+residuals are. Checks: the full-log arm equals `memory_lab` to 5e-7 on dev and LOO.
 
-- leave-one-dataset-out memory (log restricted to the target dataset, to the other two, or full)
-  and the share of each question's neighbours from its own dataset (descriptive);
-- neighbour space: dense, TF-IDF, or reciprocal-rank fusion of the two;
-- teacher agreement: Kendall tau between gte and granite per train question; log rows below the
-  10% or 25% quantile filtered out, or weights multiplied by max(tau, 0);
-- residual stability: free vectors refitted on 3 random 40-of-50 candidate subsets; the mean of the
-  subset residuals as a memory.
+Arms: leave-one-dataset-out logs (log = one dataset, the two others, or all), neighbour space
+(dense, TF-IDF, reciprocal-rank fusion `fused`), teacher-agreement filters (drop log rows below the
+10% / 25% quantile of Kendall tau between gte and granite, or weight by max(tau, 0)), and the mean of
+three residuals refitted on random 40-of-50 candidate subsets (`avg_subsets`).
 
-Rule (`settings.rule`): among the memory arms one is picked on `select` by hybrid macro; path M
-reopens only if its `report` hybrid gain is ≥ +0.2 and its LOO hybrid CI is above 0.
+| Arm | Dense report macro Δ | Dense LOO macro Δ | Hybrid report macro Δ | Hybrid LOO macro Δ |
+|---|---|---|---|---|
+| Own dataset only (`lodo_own`) | +0.66 (p 0.17) | +0.94 [0.64, 1.24] | +0.03 | −0.05 [−0.23, 0.13] |
+| Other two datasets only (`lodo_others`) | −0.44 (p 0.29) | +0.01 [−0.14, 0.16] | +0.08 | −0.66 [−0.94, −0.39] |
+| Full log, dense neighbours (`lodo_all`) | +0.70 (p 0.14) | +0.94 [0.65, 1.23] | +0.04 | −0.09 [−0.26, 0.08] |
+| TF-IDF neighbours | +0.65 (p 0.18) | +1.15 [0.82, 1.47] | +0.23 | −0.08 [−0.32, 0.15] |
+| **RRF of dense and TF-IDF (`fused`, rule pick)** | +0.76 (p 0.10) | +1.01 [0.71, 1.32] | **+0.15 (p 0.47)** | **+0.10 [−0.07, 0.26]** |
+| Agreement filter 10% / 25% | +0.63 / +0.51 | +0.89 / +0.77 | +0.02 / −0.01 | −0.12 / −0.15 |
+| Agreement weight | +0.61 | +0.96 | +0.06 | −0.09 |
+| Mean of subset residuals | +0.44 | +0.73 | −0.02 | −0.16 |
+
+Descriptive findings:
+
+- **The memory is in-domain.** Own-dataset share of the 50 neighbours on dev: NFCorpus 94%,
+  SciFact 61%, FiQA 99% (weight share 96 / 79 / 99%). Dense LOO from the other datasets' log is
+  +0.01 against +0.94 from the own log. Per dataset (dense LOO, own log): NFCorpus +0.80, SciFact
+  +2.08, FiQA −0.06. FiQA, the largest log, gets nothing from its own memory in LOO.
+- **The teachers disagree a lot inside the top-50.** Median Kendall tau gte–granite 0.43 / 0.47 /
+  0.48 (N / S / F); the residuals they induce still point the same way (median cosine 0.84 on
+  NFCorpus). Filtering or weighting by agreement does not help.
+- **Residuals are stable to the candidate sample.** Cosine between residuals refitted on different
+  40-of-50 subsets: 0.87–0.89 mean; to the full-50 residual 0.92–0.94. Averaging them does not help.
+- **Neighbour space matters a little in dense** (TF-IDF LOO +1.15 vs dense +0.94) and not in the
+  hybrid, where BM25 already carries the lexical signal.
+
+Decision (`decision`): pick `fused`, report hybrid +0.15 < +0.2 and LOO CI crosses 0, so **path E
+stays**. The `report→select` rows in the file pick α on the half they report on and are
+descriptive only (`settings.note_selection_bias`).
+
+### 5.16 Teacher at query time: re-rank, score fusion, cascade (`rerank-dev`)
+
+First run after D22 (teacher allowed at query time). Code and result at `3516983` (clean rerun),
+`runs/rerank_dev.json` (commit `d5f111b`, CPU, 0.21 h without the latency probe). Rule `RR_RULE`
+fixed in code before the run: the arm picked on `select` becomes the candidate for the
+pre-registered test only if its `report` gain over the hybrid is ≥ +0.5 macro with p < 0.05 and its
+LOO CI is above 0.
+
+Arms over the hybrid top-50 (α per dataset from `select`): re-rank by gte, granite or their
+z-score mean; score fusion (1 − β)·z(first stage) + β·z(teacher), β ∈ {0, 0.1, …, 1} picked per
+dataset on `select`; the same with the hybrid+memory first stage. Teacher scores come from the
+cache (strict reads); pairs not in the cache are dropped from the ranking (`dropped`).
+
+| Arm | Report Δ N / S / F | **Report macro Δ (p)** | Reverse | LOO macro Δ [95% CI] | LOO N / S / F |
+|---|---|---|---|---|---|
+| hybrid + memory | +0.47 / −0.25 / −0.09 | +0.04 (0.84) | +0.32 | −0.09 [−0.26, 0.08] | +0.29 / +0.25 / −0.82 |
+| re-rank gte | +1.07 / +7.22 / +5.21 | +4.50 (0.0008) | +1.51 | +1.55 [0.94, 2.16] | −0.86 / −0.38 / +5.89 |
+| re-rank granite | +1.40 / +5.76 / +1.83 | +2.99 (0.002) | +1.81 | +0.80 [0.29, 1.30] | −0.32 / +1.00 / +1.71 |
+| re-rank ensemble | +2.14 / +8.39 / +5.39 | +5.31 (0.0001) | +2.84 | +2.61 [2.08, 3.14] | +0.26 / +1.67 / +5.90 |
+| **fuse gte (rule pick; β 0.7 / 0.6 / 0.8)** | +2.70 / +6.21 / +6.64 | **+5.18 (0.0001)** | +2.61 | **+3.32 [2.90, 3.75]** | +1.00 / +1.94 / +7.03 |
+| fuse granite | +2.16 / +3.96 / +3.21 | +3.11 (0.0001) | +2.34 | +2.13 [1.74, 2.52] | +1.04 / +2.19 / +3.15 |
+| fuse ensemble | +2.49 / +4.91 / +5.39 | +4.26 (0.0001) | +3.11 | +3.14 [2.77, 3.52] | +1.11 / +2.43 / +5.90 |
+| fuse gte + memory | +2.83 / +3.72 / +5.81 | +4.12 (0.0001) | +2.41 | +3.04 [2.70, 3.39] | +1.12 / +1.73 / +6.29 |
+| fuse ensemble + memory | +2.48 / +8.15 / +5.64 | +5.42 (0.0001) | +3.55 | +3.16 [2.71, 3.61] | +1.42 / +2.29 / +5.76 |
+
+Decision (`decision`): `fuse_gte` passes all three conditions; **`candidate_for_test` true**.
+Readings:
+
+- Fusing the teacher with the first stage beats pure re-ranking in LOO for every teacher (gte +3.32
+  vs +1.55): pure re-ranking loses on NFCorpus and SciFact in LOO, fusion never does.
+- The memory adds nothing once the teacher is in the loop (fuse gte + memory +3.04 vs +3.32 LOO).
+- Cascade (teacher only on the least certain share f of the questions, label-free signals): with
+  the first-stage top-1/top-2 margin, `fuse_gte` reaches 43 / 64 / 82% of its full gain at f 0.2 /
+  0.3 / 0.5 on `report` and 36 / 44 / 69% in LOO; 85% at f 0.7 in LOO. Entropy is similar. The
+  memory's nearest-neighbour cosine is the weakest signal (58% at f 0.5, LOO).
+- Latency per question for gte on the top-50: 2.3–3.8 s on the GTX 1650 (from the dev labelling
+  throughput), 1.1 s on the T4 (FiQA), 16–24 s on the local CPU (measured in this run while another
+  CPU job ran; the earlier run without it measured 12.8–19.4 s). The ensemble doubles these.
+
+Caveats (from the review of this run):
+
+- **Cached pairs.** Teacher scores exist only for the pairs labelled earlier (hybrid top-50 at the
+  teacher-dev α). Where the current first stage differs, the missing pairs are dropped:
+  `beta0_vs_first_stage_max_abs_diff` is 0.08 on dev and 0.37 in LOO, so the reference arm is
+  slightly favoured (by at most that much); the memory arms lose more pairs (`dropped`) and are
+  handicapped.
+- **`report` is not fully fresh.** The two teachers were chosen on the whole dev in phase 2a; only
+  β is chosen on `select` here. LOO is the cleaner estimate (+3.32).
+- This breaks the original premise "no teacher at query time" (D22); it is the method under the new
+  premises, not under the old ones.
 
 ---
 
@@ -1453,7 +1531,7 @@ the current plan is 10.0.
 
 ### 10.0 Plan after D22 (plan, not results)
 
-1. **`rerank-dev` (running).** Teacher re-ranking, score fusion of teacher and first stage
+1. **`rerank-dev` (done, section 5.16: `fuse_gte` passes the rule).** Teacher re-ranking, score fusion of teacher and first stage
    (β in {0, 0.1, ..., 1}), and cascades (teacher only on the least certain share of the
    questions, by label-free margin or entropy of the first-stage scores) over the hybrid first
    stage, with and without the memory, on dev and LOO, with CPU latency. Rule fixed before the

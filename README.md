@@ -589,7 +589,9 @@ Resultados, diferença para o base na média dos três datasets, metade `report`
 | Mapa de saída com lotes balanceados, contra o proporcional | -0,06 (p = 0,80) | `runs/output_adapter_balanced.json` |
 | LoRA da fase 3 com dropout do backbone desligado, contra ligado | -0,30 (p = 0,47) | `runs/k1_dropout.json` |
 | Melhor de 54 variantes da memória, no híbrido | +0,01; LOO -0,10 [-0,26; 0,06]; a regra mantém o caminho E | `runs/memory_variants.json` |
-| Diagnósticos da memória | rodando | `runs/memory_diagnostics.json` |
+| Diagnósticos da memória (melhor braço: vizinhos por fusão denso + TF-IDF) | híbrido +0,15; LOO +0,10 [-0,07; 0,26]; a regra mantém o caminho E. Memória só com os outros datasets: LOO denso +0,01 | `runs/memory_diagnostics.json` |
+| Professor na consulta: fundir notas do gte com o híbrido (escolhido pela regra) | +5,18 (p = 0,0001); LOO +3,32 [2,90; 3,75]; candidato ao teste | `runs/rerank_dev.json` |
+| Reordenar o top-50 com o conjunto gte + granite | +5,31 (p = 0,0001); LOO +2,61 [2,08; 3,14] | `runs/rerank_dev.json` |
 
 - A memória não é cache de quase duplicatas (65,4% do ganho LOO vem de vizinhos com cosseno
   ≥ 0,90, abaixo dos 70% da regra). O ganho no denso some no híbrido: o BM25 já cobre o que ela
@@ -620,10 +622,12 @@ uv run python run.py memory-diagnostics                # dataset de fora, espaç
 uv run python run.py rerank-dev                        # professor na consulta: reordenar, fundir notas, cascatas, latência -> runs/rerank_dev.json
 ```
 
-O `rerank-dev` usa o professor na consulta (permitido pelo D22) e está rodando. Regra fixada antes
-do resultado (`RR_RULE` no `run.py`): o melhor braço na `select` só vira candidato ao teste final
-se ganhar do híbrido por +0,5 ou mais na média da `report`, com p < 0,05, e com o IC do LOO acima
-de 0. O `memory-moe` da fase 4 está na seção anterior.
+O `rerank-dev` usa o professor na consulta (permitido pelo D22). Regra fixada antes do resultado
+(`RR_RULE` no `run.py`): o melhor braço na `select` só vira candidato ao teste final se ganhar do
+híbrido por +0,5 ou mais na média da `report`, com p < 0,05, e com o IC do LOO acima de 0. A fusão
+com o gte passou nas três condições. Cascata sem rótulo (professor só na metade das perguntas com
+menor margem no primeiro estágio): 82% do ganho na `report`, 69% no LOO. Detalhes e ressalvas no
+`docs/research-log.md`, seções 5.15 e 5.16. O `memory-moe` da fase 4 está na seção anterior.
 
 ## Rodando no Kaggle
 

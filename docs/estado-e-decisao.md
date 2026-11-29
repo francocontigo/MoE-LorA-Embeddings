@@ -32,7 +32,8 @@ denso e some no híbrido. Por isso o dono soltou as premissas (D22, 29/11): o ar
 | — | Sensibilidade ao peso da fusão (alpha) | nenhuma escolha justa de alpha dá ganho no híbrido | `runs/memory_lab_ensemble.json` `hybrid_alpha` |
 | A7, B1, B3, ext. 3 | Controles do negativo: LoRA supervisionado, bge-base, duas torres, mapa no espaço de saída, amostragem balanceada, dropout | nenhum bate o base | log 5.13 |
 | — | 54 variantes da memória (temperatura, PCA, portões) | regra mantém o caminho E | `runs/memory_variants.json` |
-| — | Diagnósticos da memória (deixar um dataset de fora, espaço dos vizinhos, acordo dos professores, estabilidade) | rodando | `runs/memory_diagnostics.json` |
+| — | Diagnósticos da memória (deixar um dataset de fora, espaço dos vizinhos, acordo dos professores, estabilidade) | regra mantém o caminho E; a memória só funciona com perguntas do próprio dataset | `runs/memory_diagnostics.json`, log 5.15 |
+| D22 | Professor na consulta: reordenar, fundir notas, cascata | **regra aprovada**: fusão com o gte +5,18 na `report` (p = 0,0001), +3,32 no LOO; candidato ao teste | `runs/rerank_dev.json`, log 5.16 |
 | 5 a 7 | Reatribuição, crescimento, teste final | 5 e 6 saíram; o teste vem depois do pré-registro | plano |
 
 ## Resultados principais
@@ -87,6 +88,37 @@ Um alpha único para os dois braços chega a +1,44 na `report` em 0,9, mas é o 
 escolhido olhando a `report`, e mede sobretudo o base fora do próprio melhor alpha (1,17 abaixo
 dele, contra 0,21 da memória). Não é resultado.
 
+Diagnósticos da memória (`runs/memory_diagnostics.json`, log 5.15): no LOO denso, a memória feita só
+com perguntas dos outros dois datasets dá +0,01, contra +0,94 com as do próprio dataset; 61% a 99%
+dos vizinhos vêm do próprio dataset. O FiQA, o maior log, não ganha nada da própria memória no LOO
+(−0,06). Os dois professores discordam bastante dentro do top-50 (tau de Kendall mediano 0,43 a
+0,48), mas filtrar ou pesar o log pelo acordo não ajuda. Os resíduos são estáveis a trocar 10 dos 50
+candidatos (cosseno 0,87 a 0,89). Vizinhos por TF-IDF ou por fusão das duas listas ajudam um pouco
+no denso e nada no híbrido.
+
+Professor na consulta (D22), diferença para o híbrido, `runs/rerank_dev.json`, log 5.16:
+
+| Sistema | `report` (p) | LOO [IC 95%] |
+|---|---|---|
+| híbrido + memória | +0,04 (0,84) | −0,09 [−0,26; 0,08] |
+| reordenar o top-50 com o gte | +4,50 (0,0008) | +1,55 [0,94; 2,16] |
+| reordenar com o conjunto gte + granite | +5,31 (0,0001) | +2,61 [2,08; 3,14] |
+| **fundir notas do gte com o híbrido (escolhido pela regra)** | **+5,18 (0,0001)** | **+3,32 [2,90; 3,75]** |
+| fundir notas do conjunto | +4,26 (0,0001) | +3,14 [2,77; 3,52] |
+| fundir gte + memória | +4,12 (0,0001) | +3,04 [2,70; 3,39] |
+
+- Fundir é melhor que só reordenar: reordenar perde no NFCorpus e no SciFact no LOO, fundir nunca.
+- Com o professor na consulta, a memória não acrescenta nada.
+- Cascata sem rótulo (professor só nas perguntas em que o primeiro estágio tem menor margem entre o
+  1º e o 2º documento): com metade das perguntas, 82% do ganho na `report` e 69% no LOO; com 70%
+  das perguntas, 85% no LOO.
+- Latência do gte no top-50 por pergunta: 2,3 a 3,8 s na GTX 1650, 1,1 s no T4, 16 a 24 s na CPU
+  local (medida com outro processo rodando junto; antes, sem ele, 12,8 a 19,4 s).
+- Ressalvas: as notas do professor só existem para os pares rotulados antes; pares fora do cache
+  saem da lista, o que favorece o híbrido em no máximo 0,08 (dev) e 0,37 (LOO). Os professores
+  foram escolhidos no dev inteiro na fase 2a, então a `report` não é totalmente nova; o LOO é a
+  estimativa mais limpa.
+
 Referências de escala:
 
 - O professor reordenando o top-50 fica 1,38 / 2,99 / 6,41 pontos acima do melhor híbrido base no
@@ -114,6 +146,8 @@ Referências de escala:
 | O professor escolhe a configuração sem rótulo | **Parcial** (tau 0,53 a 0,67; custa 0,22 a 0,60 ponto) | `runs/lora_k1_*.json` |
 | O adaptador não perde efeito em documentos indexados depois | **Inconclusiva** | `runs/drift_*.json` |
 | A memória vale em outros encoders | **Não testada** (o nó A3 não rodou depois da regra D21) | — |
+| A memória transfere entre domínios | **Não**: memória dos outros datasets dá +0,01 no LOO denso | `runs/memory_diagnostics.json` |
+| Fundir as notas do professor com o híbrido melhora a busca (premissas do D22) | **Sustentada no dev**: +5,18 na `report`, +3,32 no LOO; falta o teste | `runs/rerank_dev.json` |
 
 ## Ressalvas que valem para tudo
 
@@ -147,7 +181,7 @@ regra do híbrido não cobre.
 
 ### Próxima etapa (plano, sem resultados)
 
-1. `rerank-dev` (rodando): reordenar com o professor, fundir as notas do professor com o primeiro
+1. `rerank-dev` (feito, log 5.16: a fusão com o gte passou na regra): reordenar com o professor, fundir as notas do professor com o primeiro
    estágio e cascatas (professor só em parte das perguntas) sobre o híbrido, com e sem memória, no
    dev e no LOO, medindo a latência. Regra fixada antes do resultado (`RR_RULE` no `run.py`): o
    melhor braço na `select` só vira candidato ao teste se ganhar do híbrido por +0,5 ou mais na
