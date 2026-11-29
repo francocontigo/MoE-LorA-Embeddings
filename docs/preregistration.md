@@ -1,6 +1,6 @@
 # Pre-registration of the final test
 
-Status: DRAFT. Becomes binding when committed with the `frozen_sha256` line filled in. The test
+Status: binding from the commit that filled in the `frozen_sha256` line (2026-11-29). The test
 split is read once, by `run.py final-test`, after that commit; the command refuses to run twice.
 
 ## What is tested
@@ -38,7 +38,21 @@ Choices, all made on train and dev only (`run.py freeze-test`):
   (no pair dropped);
 - the test qrels are not read by `freeze-test`.
 
-Frozen values (filled from `runs/final_frozen.json`): alpha TBD, beta TBD.
+Frozen values (from `runs/final_frozen.json`, `freeze-test` on Kaggle at commit `65d4fff`, clean
+tree, 0 teacher pairs missing on dev and test; stored in commit `3136d06`), per dataset NFCorpus /
+SciFact / FiQA:
+
+| | NFCorpus | SciFact | FiQA |
+|---|---|---|---|
+| alpha, `hybrid` | 0.5 | 0.7 | 0.8 |
+| alpha, `hybrid_memory` | 0.7 | 0.9 | 0.8 |
+| beta, `fuse_gte` | 0.6 | 0.6 | 0.8 |
+| beta, `fuse_ensemble` | 0.8 | 0.8 | 0.8 |
+| beta, `fuse_gte_memory` | 0.7 | 0.3 | 0.8 |
+
+In-sample dev macro nDCG@10 at these picks: `hybrid` 50.19, `fuse_gte` 54.81 (+4.62); the other
+arms are in `dev_ndcg10` of the same file. The `hybrid` alphas equal the phase 1 alphas
+(`runs/baselines.json`), so `hybrid` should reproduce 36.46 / 72.92 / 41.50 on test.
 
 Two departures from the dev comparison that passed the rule, stated before the test is read:
 - `rerank_dev` picked alpha and beta on the `select` half and reported on `report`. The frozen
@@ -78,4 +92,4 @@ Two departures from the dev comparison that passed the rule, stated before the t
 The published baselines and the base hybrid's test numbers from phase 1 (`runs/baselines.json`)
 are shown next to it for reference.
 
-frozen_sha256: TBD
+frozen_sha256: 43d6596442fd96b6cea9f5c2190be91889d82e47c40a7b32776c3f151bcc2b0d
