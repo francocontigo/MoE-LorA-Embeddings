@@ -71,6 +71,24 @@ correção de Holm. Fonte: `runs/final_test.json`.
 - O `hybrid` reproduz os números de test da fase 1 (36,46 / 72,92 / 41,50). A diferença de 0,05
   no NFCorpus vem da borda do top-50.
 
+### De onde vem o `hybrid` de referência
+
+Nenhum paper publica esse `hybrid`. Ele foi montado aqui (`run.py baselines`): dense
+`bge-small-en-v1.5` + BM25 do `bm25s`, fusão convexa com `alpha` escolhido no dev (0,5 / 0,7 /
+0,8). As duas peças têm número publicado, e o harness reproduz os dois no test com desvio máximo
+de 0,07 (`runs/baselines.json`):
+
+| Sistema (test) | NFCorpus | SciFact | FiQA | Fonte |
+|---|---|---|---|---|
+| BM25, publicado | 32,1 | 68,7 | 25,1 | paper do bm25s, arXiv 2407.03618, Tabela 3 |
+| `bge-small`, publicado | 34,3 | 71,3 | 40,3 | model card do `bge-small-en-v1.5` |
+| `bge-small`, este repo | 34,30 | 71,27 | 40,35 | `runs/baselines.json` |
+| `hybrid`, este repo | 36,46 | 72,92 | 41,50 | `runs/baselines.json` |
+
+O `hybrid` fica 1,65 ponto acima do dense sozinho na média. Ele é a referência por ser o sistema
+que se usaria em produção e uma baseline mais forte que qualquer modelo publicado sozinho. Os
+números publicados servem para validar o harness; a comparação do +4,10 é contra esse `hybrid`.
+
 Custo na hora da busca: 50 pares de cross-encoder por pergunta, 1,2 a 2,0 s numa T4 e 2,3 a 3,8 s
 numa GTX 1650 (`runs/final_frozen.json`, `runs/rerank_dev.json`).
 
