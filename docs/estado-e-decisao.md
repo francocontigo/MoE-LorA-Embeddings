@@ -34,7 +34,8 @@ denso e some no híbrido. Por isso o dono soltou as premissas (D22, 29/11): o ar
 | — | 54 variantes da memória (temperatura, PCA, portões) | regra mantém o caminho E | `runs/memory_variants.json` |
 | — | Diagnósticos da memória (deixar um dataset de fora, espaço dos vizinhos, acordo dos professores, estabilidade) | regra mantém o caminho E; a memória só funciona com perguntas do próprio dataset | `runs/memory_diagnostics.json`, log 5.15 |
 | L1 | Qualidade das notas dos professores contra os rótulos de treino | conjunto 54,5 contra 52,0 do primeiro estágio (nDCG@10 no treino); teto da lista 75,6; no NFCorpus o gte fica abaixo do primeiro estágio | `runs/label_quality.json`, log 5.17 |
-| L2, L3 | GPL (perguntas sintéticas) e curva de eficiência de rótulos | rodando no Kaggle | log 5.18 |
+| L3 | Curva de rótulos: duas torres supervisionadas com 1%, 10% e 100% dos rótulos de treino (referência; quebra a premissa sem rótulo) | nenhuma fração bate o base sem treino na `report`. Com 100%: denso −0,76, híbrido +1,14 (p 0,15), híbrido + fusão com o gte −0,25. Com 1%, o denso perde 3,80 | `runs/label_curve.json`, log 5.18 |
+| L2 | GPL: perguntas sintéticas notadas pelos dois professores, duas torres com MarginMSE | dados prontos (37.951 perguntas); treino rodando no Kaggle. Regra fixada antes do resultado: GPL + fusão contra base + fusão, ≥ +0,5 e p < 0,05 na `report` | `runs/gpl_data.json`, log 5.18 |
 | D22 | Professor na consulta: reordenar, fundir notas, cascata | **regra aprovada**: fusão com o gte +5,18 na `report` (p = 0,0001), +3,32 no LOO; candidato ao teste | `runs/rerank_dev.json`, log 5.16 |
 | 5 a 7 | Reatribuição, crescimento, teste final | 5 e 6 saíram; o teste vem depois do pré-registro | plano |
 

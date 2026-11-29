@@ -40,7 +40,8 @@ Conventions:
 | — | Premises dropped (D22) | rules fixed per run | see below | section 10.0 |
 | — | Teacher at query time: re-rank, fusion, cascade | `RR_RULE`: report ≥ +0.5, p < 0.05, LOO CI > 0 | **passed**: `fuse_gte` +5.18 report, +3.32 LOO, candidate for the test | `runs/rerank_dev.json` (`d5f111b`), section 5.16 |
 | L1 | Pseudo-label quality of the teachers vs train qrels | none (descriptive) | done: ensemble 54.5 vs first stage 52.0 train nDCG@10, oracle 75.6 | `runs/label_quality.json` (`2b1c279`), section 5.17 |
-| L2, L3 | GPL (synthetic questions), label-efficiency curve | rules fixed per run | running on Kaggle | section 5.18 |
+| L3 | Label-efficiency curve: supervised both towers with 1%, 10%, 100% of the train qrels (reference, breaks the label-free premise) | none (reference curve) | done: no fraction beats the untrained base on `report`; 100% gives dense −0.76, hybrid +1.14 (p 0.15), hybrid + fuse_gte −0.25 | `runs/label_curve.json` (`5602e9d`), section 5.18 |
+| L2 | GPL: synthetic questions labelled by both teachers, both towers with MarginMSE | fixed before results (5.18): GPL + fuse_gte vs base + fuse_gte, report ≥ +0.5, p < 0.05 | data done (37,951 questions); training running on Kaggle | `runs/gpl_data.json` (`5602e9d`), section 5.18 |
 | 5-7 | Reassignment, growth, final test | see plan | 5 and 6 dropped; final test after pre-registration | the plan |
 | ext. 3 | Output-vector adapter for closed API embeddings | none | done (Q-REACT-style low-rank / MLP map): 0.00 vs base | `runs/output_adapter.json`, section 5.13 |
 
@@ -1105,16 +1106,60 @@ not (5.16), and students distilled from these teachers do not beat the base (5.1
 signal they distil is weak outside FiQA. It also bounds what GPL-style training (L2) can learn from
 the same teachers.
 
-### 5.18 Block L on Kaggle (running)
+### 5.18 Block L on Kaggle
 
 Launched 2026-11-29 at commit `2b1c279` (code reviewed, `d24a655`): `gpl-data` (L2, synthetic
-questions labelled by both teachers; estimate 2.35–2.5 h T4) and `label-curve` (L3, supervised
-both-towers reference at 1%, 10% and 100% of the train qrels; estimate 2.4–2.8 h, depends on an
-unmeasured fp16 speed-up). `gpl-train` follows once `gpl-data`'s files are merged into the cache
-dataset. Each command records its cuts against the full design in `settings.cuts` (3 h Kaggle run
-budget): GPL with 4,000 FiQA documents of 57,638, one epoch, two seeds, ensemble labels only;
-label-curve with at most 2 epochs, seeds 2/1/1, and the smaller fractions reusing the lr picked at
-p = 1. The full designs return by changing constants only, after the quota renews on 2026-12-05.
+questions labelled by both teachers) and `label-curve` (L3, supervised both-towers reference at 1%,
+10% and 100% of the train qrels), in parallel on two T4 sessions; `gpl-train` after `gpl-data`'s
+files were merged into the cache dataset. Each command records its cuts against the full design in
+`settings.cuts` (3 h Kaggle run budget): GPL with 4,000 FiQA documents of 57,638, one epoch, two
+seeds, ensemble labels only; label-curve with at most 2 epochs, seeds 2/1/1, and the smaller
+fractions reusing the lr picked at p = 1. The full designs return by changing constants only, after
+the quota renews on 2026-12-05.
+
+**L2 data** (`runs/gpl_data.json`, run at `2b1c279`, clean; committed in `5602e9d`; 1.97 h T4).
+`BeIR/query-gen-msmarco-t5-base-v1`, 3 questions per document: 10,722 / 15,383 / 11,846 kept
+(NFCorpus / SciFact / FiQA) after dropping 495 duplicates and 2 SciFact questions equal to a dev or
+test question. 113,845 (question, document) pairs scored by each teacher, none missing; T4 rates 28.5
+/ 31.8 / 55.7 pairs/s (gte) and 27.6 / 30.7 / 53.9 (granite). The scores were merged into the cache
+with `INSERT OR IGNORE`; every key shared with the local cache had the same value (max difference 0).
+
+**L3 label curve** (`runs/label_curve.json`, run at `2b1c279`, clean; committed in `5602e9d`; 2.07 h
+T4). bge-small, both towers, InfoNCE with 7 hard negatives, trained on nested subsets of the train
+qrels; reference = the untrained model through the same pipeline in the same run. Delta of the seed
+mean on `report` (picked on `select`), macro nDCG@10, paired sign-flip p in brackets:
+
+| Train labels (questions N / S / F) | Seeds | Dense | Hybrid | Hybrid + fuse_gte |
+|---|---|---|---|---|
+| base on `report` | — | 50.97 | 50.63 | 55.84 |
+| 1% (26 / 7 / 55) | 1 | −3.80 (0.0001) | −1.01 (0.19) | −0.90 (0.18) |
+| 10% (258 / 71 / 550) | 1 | −0.86 (0.36) | +0.51 (0.48) | −1.77 (0.04) |
+| 100% (2,582 / 707 / 5,500) | 2 | −0.76 (0.52) | +1.14 (0.15) | −0.25 (0.75) |
+
+Pick at 100%: lr 3e-5, 2 epochs; seed std of the `report` macro 0.15 / 0.68 / 0.53. The other
+direction (`report`→`select`) gives +2.08 / +3.08 (p 0.0008) / +3.31 (p 0.0002) at 100%, but there
+the (lr, epoch) pick differs between the halves (`same_pick_both_ways` false) and that direction
+reuses the seeds trained for the `select` pick, so it is not clean for the hybrid and fusion rows.
+Most of the gap between directions is SciFact (50 questions per half): dense −3.32 one way, +5.64
+the other.
+
+Reading: training with every train label (8,789 questions) does not beat the untrained bge-small on
+`report` in any arm, and 1% of the labels hurts the dense retriever. It does not add to the teacher
+at query time either: fusion with gte over the fine-tuned first stage is within 0.25 of fusion over
+the base. So the label-free students' failure (5.13) is not explained by the missing labels: with
+this recipe, this encoder and these dev sizes, labels give at most about +1 on the hybrid, not
+significant. This agrees with the earlier one-seed supervised runs (`runs/both_towers.json` −1.71,
+`runs/lora_supervised.json` −0.28) under a second recipe. Limits: 2 epochs, 2 lr values, one seed
+below 100%.
+
+**L2 rule, fixed before `gpl-train` reports** (written while it runs, 2026-11-29):
+- Primary: GPL hybrid + fuse_gte against the base hybrid + fuse_gte of the same run, seed mean,
+  `select`→`report`. If macro ≥ +0.5 and p < 0.05, the GPL first stage replaces the base in the
+  candidate pipeline for the pre-registration (it needs re-indexing, allowed by D22). Otherwise the
+  candidate stays base hybrid + fuse_gte (5.16).
+- Secondary: GPL hybrid against base hybrid, same thresholds: reported as a first-stage result
+  without the teacher at query time; it does not change the candidate by itself.
+- `report`→`select` counts only if `same_pick_both_ways` is true.
 
 ---
 

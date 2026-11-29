@@ -593,6 +593,7 @@ Resultados, diferença para o base na média dos três datasets, metade `report`
 | Professor na consulta: fundir notas do gte com o híbrido (escolhido pela regra) | +5,18 (p = 0,0001); LOO +3,32 [2,90; 3,75]; candidato ao teste | `runs/rerank_dev.json` |
 | Reordenar o top-50 com o conjunto gte + granite | +5,31 (p = 0,0001); LOO +2,61 [2,08; 3,14] | `runs/rerank_dev.json` |
 | L1: notas dos professores contra os rótulos de treino (nDCG@10, média) | primeiro estágio 52,0; gte 53,4; granite 52,6; conjunto 54,5; teto do top-50 75,6 | `runs/label_quality.json` |
+| L3: duas torres supervisionadas com 100% dos rótulos de treino (referência), contra o base sem treino | denso -0,76 (p = 0,52); híbrido +1,14 (p = 0,15); híbrido + fusão com o gte -0,25 (p = 0,75). Com 1% dos rótulos, denso -3,80 | `runs/label_curve.json` |
 
 - A memória não é cache de quase duplicatas (65,4% do ganho LOO vem de vizinhos com cosseno
   ≥ 0,90, abaixo dos 70% da regra). O ganho no denso some no híbrido: o BM25 já cobre o que ela
