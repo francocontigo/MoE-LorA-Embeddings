@@ -44,7 +44,10 @@ ENSEMBLE = ["Alibaba-NLP/gte-reranker-modernbert-base", "ibm-granite/granite-emb
 def candidates(d, name, qids, k=CANDIDATES):
     """Top-k documents of the dense+BM25 convex fusion for each query id, with alpha picked on
     the dev split exactly as the baselines pick it. qids may come from train or dev, never test.
-    Returns (alpha, {qid: {doc_id: fusion score}})."""
+    Returns (alpha, {qid: {doc_id: fusion score}}).
+    Test pairs may exist in the teacher cache (scored by `run.py freeze-test` for the final
+    evaluation only); training reads teacher scores only through candidates / experts.prepare,
+    which refuse test ids, so those pairs never reach a training target."""
     if set(qids) & d["qrels"]["test"].keys():
         raise ValueError("test queries cannot be candidates")
     dev = list(d["qrels"]["dev"])

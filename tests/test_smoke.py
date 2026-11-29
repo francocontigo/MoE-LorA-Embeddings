@@ -695,3 +695,56 @@ def test_margin_mse_by_hand():
     t4 = torch.randn(5)
     parts = sum(margin_mse(q4[s], p4[s], n4[s], t4[s]) * (s.stop - s.start) / 5 for s in (slice(0, 2), slice(2, 4), slice(4, 5)))
     assert parts.item() == pytest.approx(margin_mse(q4, p4, n4, t4).item())
+
+
+def test_final_guards(tmp_path):
+    from run import _final_guards, _sha256
+
+    frozen, prereg, out = tmp_path / "frozen.json", tmp_path / "prereg.md", tmp_path / "final_test.json"
+    frozen.write_text('{"arms": []}')
+    prereg.write_text(f"# x\n\nfrozen_sha256: {_sha256(frozen)}\n")
+    assert _final_guards(out, frozen, prereg, dirty=False) == _sha256(prereg)
+    with pytest.raises(RuntimeError):
+        _final_guards(out, frozen, prereg, dirty=True)
+    prereg.write_text(f"frozen_sha256: {'0' * 64}\n")
+    with pytest.raises(ValueError):
+        _final_guards(out, frozen, prereg, dirty=False)
+    prereg.write_text("frozen_sha256: TBD\n")
+    with pytest.raises(ValueError):
+        _final_guards(out, frozen, prereg, dirty=False)
+    out.write_text("{}")
+    with pytest.raises(FileExistsError):
+        _final_guards(out, frozen, prereg, dirty=False)
+
+
+def test_final_cascade_changes_half():
+    import numpy as np
+
+    from run import FT_CASCADE, cascade
+
+    rng = np.random.default_rng(0)
+    for n in (2, 7, 10, 323):
+        u = rng.random(n)
+        ident, fused = np.zeros((n, 5), int), np.ones((n, 5), int)  # every fused order differs from the first stage
+        pick = cascade(np.zeros(n), np.ones(n), u, FT_CASCADE["f"]).astype(bool)
+        lists = np.where(pick[:, None], fused, ident)
+        assert (lists != ident).any(1).sum() == round(0.5 * n)
+        assert set(np.flatnonzero(pick)) == set(np.argsort(-u)[:round(0.5 * n)])
+
+
+def test_holm_by_hand():
+    from run import holm
+
+    # sorted 0.01, 0.02, 0.03, 0.04 -> 4 x 0.01, max(.04, 3 x .02), max(.06, 2 x .03), max(.06, .04)
+    assert holm([0.03, 0.01, 0.04, 0.02]) == pytest.approx([0.06, 0.04, 0.06, 0.06])
+    assert holm([0.5, 0.9]) == pytest.approx([1.0, 1.0])  # capped at 1, monotone
+
+
+def test_ranked_ndcg_by_hand():
+    from run import ranked_ndcg
+
+    qrels = {"q1": {"a": 2, "b": 1}, "q2": {"z": 1}}
+    v = ranked_ndcg({"q1": ["x", "b", "a"], "q2": ["y"]}, qrels)
+    # q1, trec_eval linear gains: 1 at rank 2, 2 at rank 3; ideal 2 at rank 1, 1 at rank 2 (= 0.6199)
+    dcg, idcg = 1 / math.log2(3) + 2 / math.log2(4), 2 + 1 / math.log2(3)
+    assert v["q1"] == pytest.approx(dcg / idcg) and v["q2"] == 0.0

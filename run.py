@@ -4495,6 +4495,356 @@ def gpl_train(smoke=False):
     print(f"peak VRAM {out['peak_vram_gb']:.2f} GB, peak RAM {out['peak_ram_gb']:.2f} GB, {out['seconds']['total'] / 60:.1f} min")
 
 
+# Final test (docs/preregistration.md): freeze-test fixes every system on train and dev, final-test reads the test qrels once
+FT_ARMS = ["hybrid", "hybrid_memory", "rerank_gte", "rerank_ensemble", "fuse_gte", "fuse_ensemble", "fuse_gte_memory",
+           "cascade_margin_fuse_gte_0.5"]
+FT_PRIMARY, FT_REF = "fuse_gte", "hybrid"
+FT_FUSE = {"fuse_gte": ("hybrid", "gte"), "fuse_ensemble": ("hybrid", "ensemble"), "fuse_gte_memory": ("hybrid_memory", "gte")}
+FT_CASCADE = {"arm": "cascade_margin_fuse_gte_0.5", "fused": "fuse_gte", "signal": "margin", "f": 0.5}
+FT_FROZEN, FT_OUT, FT_PREREG = "runs/final_frozen.json", "runs/final_test.json", "docs/preregistration.md"
+FT_SMOKE = {"train": SMOKE_QUESTIONS, "dev": 4, "test": 2, "k": 10}  # per dataset; k: candidate list length (CPU teachers)
+
+
+def ranked_ndcg(ranked, qrels):
+    """{qid: nDCG@10} of ranked doc id lists {qid: [doc ids, best first]}, scored by rank (len - position, as rerank_dev's
+    ndcg_of), so pytrec_eval never re-breaks ties."""
+    return ndcg10({q: qrels[q] for q in ranked}, {q: {doc: float(len(r) - p) for p, doc in enumerate(r)} for q, r in ranked.items()})[1]
+
+
+def holm(ps):
+    """Holm step-down adjusted p-values, in the input order."""
+    order, adj, run = sorted(range(len(ps)), key=lambda i: ps[i]), [0.0] * len(ps), 0.0
+    for r, i in enumerate(order):
+        run = max(run, min(1.0, (len(ps) - r) * ps[i]))
+        adj[i] = run
+    return adj
+
+
+def freeze_test(smoke=False):
+    """Freezes every system of the final test on train and dev only: setup as rerank_dev (prepare on the train questions,
+    base = student(0), free vectors, pooled memory RR_MEMORY), alpha per dataset and first stage and beta per dataset and fuse
+    arm on the whole dev, top-CANDIDATES lists of both first stages for every dev and test question, every (question,
+    candidate) pair scored by gte and granite (score_pairs non-strict, then re-read strictly: nothing dropped), and the ranked
+    list of every FT_ARMS arm per test question. Test qrels values are never read. smoke: FT_SMOKE questions, lists of
+    FT_SMOKE["k"], teacher scores in cache/smoke/ (CPU if no CUDA), plus a dev-as-test section for final-test --smoke."""
+    cap_vram()
+    from statistics import mean
+
+    import numpy as np
+    import torch
+
+    from moe_lora.data import DATASETS, check_leakage, load
+    from moe_lora.evaluate import DEVICE
+    from moe_lora.experts import fit_free, memory, prepare, student
+    from moe_lora.index import ALPHAS, DENSE_BATCH, DENSE_QUERY_PROMPT, bm25
+    from moe_lora.teacher import CANDIDATES, ENSEMBLE, TEACHERS, teacher_run
+
+    k = FT_SMOKE["k"] if smoke else CANDIDATES
+    path = "cache/final_frozen_smoke.json" if smoke else FT_FROZEN  # smoke numbers never reach runs/
+    tnames = dict(zip(["gte", "granite"], ENSEMBLE))
+    firsts = ["hybrid", "hybrid_memory"]
+    first_of = lambda a: "hybrid_memory" if a in ("hybrid_memory", "fuse_gte_memory") else "hybrid"
+    list_splits = ["dev", "test"] if smoke else ["test"]  # dev lists stored only in smoke (dev-as-test for final-test --smoke)
+    start = t0 = time.time()
+    out = {"git_commit": _git("rev-parse", "HEAD"), "git_dirty": bool(_git("status", "--porcelain", "-uall", "--", ".", ":!runs")),
+           "breaks_premise": RR_BREAKS, "smoke": smoke, "device": DEVICE, "teachers": ENSEMBLE, "teacher_config": {m: TEACHERS[m] for m in ENSEMBLE},
+           "arms": FT_ARMS, "primary": FT_PRIMARY, "reference": FT_REF,
+           "settings": {"preregistration": FT_PREREG,
+                        "setup": "as rerank_dev: prepare on the train questions of the three datasets (ENSEMBLE teachers, strict cache "
+                        "reads), base = student(0), free vectors experts.fit_free defaults, pooled log keys = base train embeddings, "
+                        "residual = free - base; no LOO",
+                        "memory": f"k {RR_MEMORY['k']}, lambda {RR_MEMORY['lam']}, T {RR_MEMORY['temp']} on the dev and test questions "
+                        "(none of them is in the log, so no mask)",
+                        "alpha": "per dataset and first stage (hybrid, hybrid_memory) = best mean nDCG@10 over index.ALPHAS on the WHOLE "
+                        "dev (both halves), first wins ties; rerank_dev's select picks are in checks",
+                        "candidates": f"top-{k} of convex(dense top-1000, BM25 top-1000, alpha) of each first stage (first_stage_top) "
+                        "for every dev and every test question, with first-stage scores (used in memory; the file keeps the doc ids and "
+                        "the margin signal per question); test lists built through first_stage_top "
+                        "directly (teacher.candidates refuses test ids by design)",
+                        "teacher": "every (question, candidate) pair of both first stages' lists scored by gte and granite with "
+                        "teacher.score_pairs(strict=False) (missing pairs scored and written to the sqlite cache), tags "
+                        "<dataset>-final-dev and <dataset>-final-test; then re-read strictly and asserted complete: no pair dropped",
+                        "arms": {"hybrid": "the hybrid list in first-stage order", "hybrid_memory": "the memory first stage's list in order",
+                                 "rerank_<t>": "the hybrid list ordered by the teacher score, ties by first-stage order (fuse_order beta 1)",
+                                 "fuse_<t>[_memory]": "(1 - beta) z(first stage) + beta z(teacher), z per query over the list (zrows), "
+                                 "ties by first-stage order (fuse_order)",
+                                 "ensemble": "per query mean of the z-scores of gte and granite over the list (as rerank_dev)",
+                                 FT_CASCADE["arm"]: "fuse_gte on the round(0.5 n) questions of each dataset with the highest margin "
+                                 "uncertainty (-(top-1 - top-10 hybrid score), rerank_dev.uncertainty, stable order on ties), "
+                                 "the rest keep the hybrid order; n = that dataset's evaluated questions (test, or dev for the dev "
+                                 "numbers)"},
+                        "beta": f"per dataset and fuse arm = best mean nDCG@10 over {RR_BETAS} on the whole dev, first wins ties; the "
+                        "cascade arm uses fuse_gte's beta",
+                        "ranked_lists": f"per test question the top-{k} doc ids of every arm; final-test needs nothing else (no model, "
+                        "no GPU, no teacher)",
+                        "test": "test question ids and texts from d['qrels']['test'] keys (as baselines()); right after load() the "
+                        "test qrels values are replaced by None, so test qrels are never read; teacher.candidates and prepare "
+                        "still refuse test ids",
+                        "smoke": FT_SMOKE if smoke else None, "paid_calls": "none"},
+           "queries": {}, "pairs": {}, "teacher_runs": {}, "seconds": {}, "losses": {}, "checks": {}}
+    _save(out, path)
+
+    sets, test, td = {}, {}, {}
+    for name in DATASETS:
+        d = load(name)
+        check_leakage(d["queries"], d["qrels"])
+        d["qrels"]["test"] = dict.fromkeys(d["qrels"]["test"])  # ids only from here on: test qrels values are never read
+        train = list(d["qrels"]["train"])
+        sets[name] = s = prepare(d, name, train[:FT_SMOKE["train"]] if smoke else train, ENSEMBLE, f"{name}-train")
+        tq = list(d["qrels"]["test"])[:FT_SMOKE["test"]] if smoke else list(d["qrels"]["test"])
+        texts = [d["queries"][q] for q in tq]
+        test[name] = {"qids": tq, "texts": texts, "bm25": bm25(d["docs"], texts)}
+        td[name] = {"queries": d["queries"], "doc_ids": d["doc_ids"], "docs": d["docs"]}  # teacher_run's view of d
+        out["queries"][name] = {"train": len(s["texts"]), "dev": len(s["dev_qids"]), "test": len(tq)}
+        print(name, "ready", out["queries"][name], flush=True)
+    del d
+    out["seconds"]["prepare"] = time.time() - t0
+    _save(out, path)
+
+    t0 = time.time()
+    model = student(0)
+    enc = lambda texts: model.encode(texts, prompt=DENSE_QUERY_PROMPT, batch_size=DENSE_BATCH, normalize_embeddings=True, convert_to_numpy=True)
+    base = {n: {"train": enc(s["texts"]), "dev": enc(s["dev_texts"]), "test": enc(test[n]["texts"])} for n, s in sets.items()}
+    model = None
+    free = {}
+    for n, s in sets.items():
+        free[n], out["losses"][n] = fit_free(base[n]["train"], s)
+    keys = torch.from_numpy(np.concatenate([base[n]["train"] for n in DATASETS]))
+    res = torch.from_numpy(np.concatenate([free[n] - base[n]["train"] for n in DATASETS]))
+    del free
+    mem = lambda q: torch.cat([memory(c, c, keys, res, RR_MEMORY["k"], RR_MEMORY["lam"], temp=RR_MEMORY["temp"])
+                               for c in torch.from_numpy(q).split(1000)]).numpy()
+    out["seconds"]["base_and_free"] = time.time() - t0
+
+    # first stages: alpha on the whole dev, lists for dev and test
+    t0 = time.time()
+    m100 = lambda pq, ids: 100 * mean(pq[x] for x in ids)
+    FS = {sp: {F: {} for F in firsts} for sp in ["dev", "test"]}  # [split][first][name] = (qids, doc ids, [n, k] scores)
+    alpha = {F: {} for F in firsts}
+    sweep_dev = {}
+    for n, s in sets.items():
+        nd = FT_SMOKE["dev"] if smoke else len(s["dev_qids"])
+        emb = {sp: {"hybrid": base[n][sp], "hybrid_memory": mem(base[n][sp])} for sp in ["dev", "test"]}
+        for F in firsts:
+            sw = sweep(emb["dev"][F], s["dev_bm25"], s["dev_qids"], s, s["dev_qrels"])
+            a = alpha[F][n] = max(ALPHAS, key=lambda x: m100(sw[x], s["dev_qids"]))  # first wins ties
+            sweep_dev[(F, n)] = sw[a]
+            FS["dev"][F][n] = (s["dev_qids"][:nd], *first_stage_top(emb["dev"][F][:nd], s["dev_bm25"][:nd], s, a, k))
+            FS["test"][F][n] = (test[n]["qids"], *first_stage_top(emb["test"][F], test[n]["bm25"], s, a, k))
+        print(n, "first stages", alpha["hybrid"][n], alpha["hybrid_memory"][n], f"{time.time() - t0:.0f} s", flush=True)
+    del base, keys, res
+    out["alpha"] = alpha
+    with open("runs/rerank_dev.json") as f:
+        rr = json.load(f)
+    out["checks"]["alpha_full_dev_vs_rerank_dev_select"] = {"full_dev": alpha, "select_rerank_dev": rr["alpha"], "same": alpha == rr["alpha"]}
+    out["seconds"]["first_stages"] = time.time() - t0
+    _save(out, path)
+
+    # teacher scores: one teacher at a time, every pair of both first stages' lists, nothing dropped
+    t0 = time.time()
+    if smoke:
+        _gpl_smoke_teachers()  # after prepare, which read the real cache: smoke scores go to cache/smoke/ only
+    T = {sp: {n: {} for n in DATASETS} for sp in ["dev", "test"]}  # [split][name][teacher] = {qid: {doc: score}}
+    for t, m in tnames.items():
+        for sp in ["dev", "test"]:
+            for n in DATASETS:
+                cands = {}
+                for F in firsts:
+                    for q, ids in zip(*FS[sp][F][n][:2]):
+                        cands.setdefault(q, {}).update(dict.fromkeys(ids))
+                n_pairs, t1 = sum(map(len, cands.values())), time.time()
+                _, st = teacher_run(m, td[n], cands, f"{n}-final-{sp}", strict=False)
+                run, _ = teacher_run(m, td[n], cands, f"{n}-final-{sp}")  # strict re-read
+                got = sum(map(len, run.values()))
+                if got != n_pairs:
+                    raise RuntimeError(f"{t} {n} {sp}: {n_pairs - got} of {n_pairs} pairs missing after scoring")
+                T[sp][n][t] = run
+                out["pairs"].setdefault(sp, {})[n] = {"pairs": n_pairs, "questions": len(cands), "missing_after_scoring": 0}
+                out["teacher_runs"].setdefault(t, {}).setdefault(sp, {})[n] = {
+                    **st, "wall_seconds": time.time() - t1, "pairs_per_second": st["scored"] / st["seconds"] if st["seconds"] else None}
+                _save(out, path)
+                print(t, sp, n, out["teacher_runs"][t][sp][n], flush=True)
+    out["seconds"]["teacher"] = time.time() - t0
+
+    # orders: every arm per split; beta on the whole dev
+    t0 = time.time()
+
+    def tmats(sp, n):  # {first: {teacher: [n, k] scores}} over each first stage's lists
+        r = {}
+        for F in firsts:
+            qids, ids, _ = FS[sp][F][n]
+            r[F] = {t: np.array([[T[sp][n][t][q][doc] for doc in i] for q, i in zip(qids, ids)]) for t in tnames}
+            ones = torch.ones(r[F]["gte"].shape, dtype=torch.bool)
+            z = lambda x: zrows(torch.from_numpy(x), ones).numpy()
+            r[F]["ensemble"] = (z(r[F]["gte"]) + z(r[F]["granite"])) / 2
+        return r
+
+    def orders(sp, n, beta):  # {arm: [n, k] column order into first_of(arm)'s list}, the cascade pick
+        tm, fs = tmats(sp, n), {F: FS[sp][F][n][2] for F in firsts}
+        ident = np.broadcast_to(np.arange(k), fs["hybrid"].shape)
+        o = {"hybrid": ident, "hybrid_memory": ident, "rerank_gte": fuse_order(fs["hybrid"], tm["hybrid"]["gte"], 1.0),
+             "rerank_ensemble": fuse_order(fs["hybrid"], tm["hybrid"]["ensemble"], 1.0)}
+        for a, (F, t) in FT_FUSE.items():
+            o[a] = {b: fuse_order(fs[F], tm[F][t], b) for b in RR_BETAS} if beta is None else fuse_order(fs[F], tm[F][t], beta[a][n])
+        u = uncertainty(fs["hybrid"])[FT_CASCADE["signal"]]
+        pick = cascade(np.zeros(len(u)), np.ones(len(u)), u, FT_CASCADE["f"]).astype(bool)
+        if beta is not None:
+            o[FT_CASCADE["arm"]] = np.where(pick[:, None], o[FT_CASCADE["fused"]], ident)
+        return o, u, pick
+
+    def ranked(sp, n, a, order):
+        qids, ids, _ = FS[sp][first_of(a)][n]
+        return {q: [i[j] for j in r] for q, i, r in zip(qids, ids, order)}
+
+    dev_qrels = {n: s["dev_qrels"] for n, s in sets.items()}
+    beta, curve = {a: {} for a in FT_FUSE}, {a: {} for a in FT_FUSE}
+    for n in DATASETS:
+        o, _, _ = orders("dev", n, None)
+        for a in FT_FUSE:
+            cur = {b: ranked_ndcg(ranked("dev", n, a, o[a][b]), dev_qrels[n]) for b in RR_BETAS}
+            curve[a][n] = {str(b): 100 * mean(v.values()) for b, v in cur.items()}
+            beta[a][n] = max(RR_BETAS, key=lambda b: mean(cur[b].values()))  # first wins ties
+    out["beta"], out["dev_beta_curves"] = beta, curve
+    out["checks"]["beta_full_dev_vs_rerank_dev_select"] = {a: {"full_dev": beta[a], "select_rerank_dev": rr["beta"][a]["select"]} for a in FT_FUSE}
+
+    # dev nDCG@10 per arm at the frozen alpha and beta; lists (test, and dev in smoke)
+    dev_pq, out["lists"], out["cascade_changed"] = {a: {} for a in FT_ARMS}, {sp: {} for sp in list_splits}, {}
+    for sp in ["dev", "test"]:
+        for n in DATASETS:
+            o, u, pick = orders(sp, n, beta)
+            R = {a: ranked(sp, n, a, o[a]) for a in FT_ARMS}
+            changed = sum(R[FT_CASCADE["arm"]][q] != R["hybrid"][q] for q in R["hybrid"])
+            out["cascade_changed"].setdefault(sp, {})[n] = {"fused": int(pick.sum()), "of": len(pick), "list_differs": changed}
+            if sp == "dev":
+                for a in FT_ARMS:
+                    dev_pq[a][n] = ranked_ndcg(R[a], dev_qrels[n])
+            if sp in list_splits:
+                cand = {F: dict(zip(FS[sp][F][n][0], FS[sp][F][n][1])) for F in firsts}
+                out["lists"][sp][n] = {q: {"candidates": {F: cand[F][q] for F in firsts}, "margin": round(float(u[i]), 6),
+                                           "cascade_fused": bool(pick[i]), "arms": {a: R[a][q] for a in FT_ARMS}}
+                                       for i, q in enumerate(FS[sp]["hybrid"][n][0])}
+    macro = lambda p: {**{n: 100 * mean(p[n].values()) for n in DATASETS}, "macro": mean(100 * mean(p[n].values()) for n in DATASETS)}
+    out["dev_ndcg10"] = {a: macro(dev_pq[a]) for a in FT_ARMS}
+    out["dev_per_query"] = {a: {n: {q: round(v, 6) for q, v in by.items()} for n, by in p.items()} for a, p in dev_pq.items()}
+    # sanity: the same questions in rerank_dev (its select alpha and beta; it dropped uncached pairs)
+    rr_pq = rr["per_query"]["dev"]
+    out["checks"]["dev_vs_rerank_dev"] = {a: {n: {"final_frozen": 100 * mean(dev_pq[a][n].values()),
+                                                  "rerank_dev": 100 * mean(rr_pq[a][n][q] for q in dev_pq[a][n]),
+                                                  "diff": 100 * mean(dev_pq[a][n][q] - rr_pq[a][n][q] for q in dev_pq[a][n])}
+                                              for n in DATASETS} for a in FT_ARMS if a in rr_pq}
+    out["checks"]["dev_hybrid_top_k_vs_sweep_max_abs_diff"] = {
+        f"{F} {n}": max(abs(dev_pq[F][n][q] - sweep_dev[(F, n)][q]) for q in dev_pq[F][n]) for F in firsts for n in DATASETS}
+    out["checks"]["beta0_vs_first_stage_dev"] = {a: {n: curve[a][n]["0.0"] - out["dev_ndcg10"][FT_FUSE[a][0]][n] for n in DATASETS} for a in FT_FUSE}
+    out["seconds"]["orders"] = time.time() - t0
+    out["seconds"]["total"] = time.time() - start
+    out["versions"] = {lib: version(lib) for lib in LIBS}
+    _save(out, path)
+    peak_memory()
+
+    print("alpha", alpha, "\nbeta", beta)
+    print(f"{'arm':<30}" + "".join(f"{n:>10}" for n in [*DATASETS, "macro"]))
+    for a, v in out["dev_ndcg10"].items():
+        print(f"{a:<30}" + "".join(f"{v[n]:>10.2f}" for n in [*DATASETS, "macro"]))
+    print("checks", {c: v for c, v in out["checks"].items() if c != "dev_vs_rerank_dev"})
+    print("dev fuse_gte vs rerank_dev", {n: round(v["diff"], 3) for n, v in out["checks"]["dev_vs_rerank_dev"]["fuse_gte"].items()})
+    print("pairs", out["pairs"], "\ncascade", out["cascade_changed"])
+    print(f"peak VRAM {out['peak_vram_gb']:.2f} GB, peak RAM {out['peak_ram_gb']:.2f} GB, {out['seconds']['total'] / 60:.1f} min")
+
+
+def _final_guards(out_path, frozen_path, prereg_path, dirty):
+    """final-test refuses to run if out_path exists, if the tree is dirty, or if prereg_path does not hold exactly one line
+    `frozen_sha256: <hex>` equal to the sha256 of frozen_path. Returns the sha256 of prereg_path."""
+    import re
+
+    if os.path.exists(out_path):
+        raise FileExistsError(f"{out_path} exists: the test is read once")
+    if dirty:
+        raise RuntimeError("git tree is dirty (outside runs/): commit first")
+    with open(prereg_path, encoding="utf-8") as f:
+        found = re.findall(r"^frozen_sha256:\s*([0-9a-f]{64})\s*$", f.read(), re.M)
+    sha = _sha256(frozen_path)
+    if found != [sha]:
+        raise ValueError(f"{prereg_path} frozen_sha256 {found} does not match {frozen_path} ({sha})")
+    return _sha256(prereg_path)
+
+
+def final_test(smoke=False):
+    """The only reader of the test qrels: per-query nDCG@10 of every frozen arm (ranked_ndcg of runs/final_frozen.json's
+    lists), primary fuse_gte vs hybrid and every other arm vs hybrid (paired_stats: delta per dataset and macro with
+    weights 1 / (3 n_dataset), sign-flip p with 10,000 permutations seed 0, 95% CI), Holm over the secondaries' macro p.
+    Refuses to run twice, on a dirty tree, or without the matching frozen_sha256 line in docs/preregistration.md. smoke:
+    cache/final_frozen_smoke.json's dev lists stand in for test (dev qrels), guards skipped, test qrels never read."""
+    from statistics import mean
+
+    from moe_lora.data import DATASETS, load
+
+    frozen_path = "cache/final_frozen_smoke.json" if smoke else FT_FROZEN
+    path = "cache/final_test_smoke.json" if smoke else FT_OUT
+    dirty = bool(_git("status", "--porcelain", "-uall", "--", ".", ":!runs"))
+    if smoke:
+        print("smoke: guards skipped (existing output, dirty tree, preregistration sha256); dev questions stand in for test")
+        prereg = None
+    else:
+        prereg = {"path": FT_PREREG, "sha256": _final_guards(path, frozen_path, FT_PREREG, dirty),
+                  "commit": _git("log", "-1", "--format=%H", "--", FT_PREREG)}
+    with open(frozen_path) as f:
+        fr = json.load(f)
+    sp = "dev" if smoke else "test"
+    arms = fr["arms"]
+    out = {"git_commit": _git("rev-parse", "HEAD"), "git_dirty": dirty, "smoke": smoke, "preregistration": prereg,
+           "frozen": {"path": frozen_path, "sha256": _sha256(frozen_path), "git_commit": fr["git_commit"], "git_dirty": fr["git_dirty"]},
+           "alpha": fr["alpha"], "beta": fr["beta"], "arms": arms, "primary": FT_PRIMARY, "reference": FT_REF,
+           "settings": {"evaluated": f"{sp} questions of the frozen lists" + (" (dev as test: smoke)" if smoke else ""),
+                        "metric": "nDCG@10 (pytrec_eval) of each arm's frozen ranked list, scored by rank (ranked_ndcg)",
+                        "stats": "paired_stats vs hybrid: delta x100 per dataset and macro (mean of the per-dataset deltas = "
+                        "questions weighted 1 / (3 n_dataset)), 95% normal CI, paired sign-flip p (10,000 permutations, seed 0)",
+                        "secondary": "every arm but hybrid and fuse_gte; Holm correction over their macro p (p_holm)",
+                        "test_qrels": "never read (smoke)" if smoke else "read here only, once"}}
+    pq = {a: {} for a in arms}
+    for n in DATASETS:
+        d = load(n)
+        if smoke:
+            d["qrels"].pop("test")  # dev stands in for test: test qrels never touched
+        qrels, L = d["qrels"][sp], fr["lists"][sp][n]
+        if not smoke and set(L) != set(qrels):
+            raise ValueError(f"{n}: frozen test questions differ from the test qrels")
+        for a in arms:
+            pq[a][n] = ranked_ndcg({q: v["arms"][a] for q, v in L.items()}, qrels)
+    del d
+    qids = {n: list(fr["lists"][sp][n]) for n in DATASETS}
+    out["ndcg10"] = {a: {**{n: 100 * mean(pq[a][n].values()) for n in DATASETS},
+                         "macro": mean(100 * mean(pq[a][n].values()) for n in DATASETS)} for a in arms}
+    out["primary_stats"] = paired_stats(pq[FT_PRIMARY], pq[FT_REF], qids)
+    sec = [a for a in arms if a not in (FT_REF, FT_PRIMARY)]
+    out["secondary_stats"] = {a: paired_stats(pq[a], pq[FT_REF], qids) for a in sec}
+    for a, p in zip(sec, holm([out["secondary_stats"][a]["macro"]["p"] for a in sec])):
+        out["secondary_stats"][a]["macro"]["p_holm"] = p
+    out["per_query"] = {a: {n: {q: round(v, 6) for q, v in by.items()} for n, by in p.items()} for a, p in pq.items()}
+    if not smoke:  # check only: the phase 1 hybrid on the same test questions (its alpha was also picked on the whole dev)
+        with open("runs/baselines.json") as f:
+            b = json.load(f)
+        out["checks"] = {"hybrid_vs_baselines": {n: {
+            "alpha_frozen": fr["alpha"]["hybrid"][n], "alpha_baselines": b["alpha"]["dense+bm25_convex"][n],
+            "comparable": fr["alpha"]["hybrid"][n] == b["alpha"]["dense+bm25_convex"][n], "final_test": out["ndcg10"][FT_REF][n],
+            "baselines": b["ndcg10_test"]["dense+bm25_convex"][n], "diff": out["ndcg10"][FT_REF][n] - b["ndcg10_test"]["dense+bm25_convex"][n]}
+            for n in DATASETS}}
+        if os.path.exists(path):
+            raise FileExistsError(path)
+    _save(out, path)
+
+    r = out["primary_stats"]["macro"]
+    print(f"PRIMARY {FT_PRIMARY} vs {FT_REF}: macro {r['gain']:+.2f} [{r['ci95'][0]:.2f}, {r['ci95'][1]:.2f}] p {r['p']:.4f} |",
+          {n: round(out["primary_stats"][n]["gain"], 2) for n in DATASETS})
+    for a in sec:
+        r = out["secondary_stats"][a]["macro"]
+        print(f"{a:<30} macro {r['gain']:+.2f} [{r['ci95'][0]:.2f}, {r['ci95'][1]:.2f}] p {r['p']:.4f} p_holm {r['p_holm']:.4f}")
+    print(f"{'arm':<30}" + "".join(f"{n:>10}" for n in [*DATASETS, "macro"]))
+    for a, v in out["ndcg10"].items():
+        print(f"{a:<30}" + "".join(f"{v[n]:>10.2f}" for n in [*DATASETS, "macro"]))
+    if "checks" in out:
+        print("checks", out["checks"])
+
+
 def _git(*args):
     return subprocess.run(["git", *args], capture_output=True, text=True).stdout.strip()
 
@@ -4519,14 +4869,14 @@ if __name__ == "__main__":
                                             "memory-moe", "free-ceiling", "fit-diag", "query-baselines", "twostage-scaled", "cpu-timing", "memory-lab",
                                             "lora-supervised", "lora-k1-base", "both-towers", "k1-dropout",
                                             "output-adapter", "memory-variants", "memory-diagnostics", "rerank-dev",
-                                            "label-quality", "label-curve", "gpl-data", "gpl-train"])
+                                            "label-quality", "label-curve", "gpl-data", "gpl-train", "freeze-test", "final-test"])
     parser.add_argument("--teachers", choices=list(K1_TEACHERS), default="ensemble",
                         help="lora-k1, drift, lora-3b, memory-moe, free-ceiling, fit-diag, twostage-scaled and memory-lab only")
-    parser.add_argument("--smoke", action="store_true", help="lora-k1-base, both-towers, label-curve, gpl-data and gpl-train only: a crash check on a small subsample")
+    parser.add_argument("--smoke", action="store_true", help="lora-k1-base, both-towers, label-curve, gpl-data, gpl-train, freeze-test and final-test only: a crash check on a small subsample")
     parser.add_argument("--balanced", action="store_true", help="output-adapter only: equal batches per dataset, at the existing pick")
     args = parser.parse_args()
-    if args.smoke and args.command not in ["lora-k1-base", "both-towers", "label-curve", "gpl-data", "gpl-train"]:
-        parser.error("--smoke is for lora-k1-base, both-towers, label-curve, gpl-data and gpl-train only")
+    if args.smoke and args.command not in ["lora-k1-base", "both-towers", "label-curve", "gpl-data", "gpl-train", "freeze-test", "final-test"]:
+        parser.error("--smoke is for lora-k1-base, both-towers, label-curve, gpl-data, gpl-train, freeze-test and final-test only")
     if args.balanced and args.command != "output-adapter":
         parser.error("--balanced is for output-adapter only")
     {"baselines": baselines, "teacher-dev": teacher_dev, "label-train": label_train, "fusion-dev": fusion_dev,
@@ -4539,4 +4889,5 @@ if __name__ == "__main__":
      "output-adapter": lambda: output_adapter(args.balanced), "memory-variants": memory_variants,
      "memory-diagnostics": memory_diagnostics, "rerank-dev": rerank_dev,
      "label-quality": label_quality, "label-curve": lambda: label_curve(args.smoke),
-     "gpl-data": lambda: gpl_data(args.smoke), "gpl-train": lambda: gpl_train(args.smoke)}[args.command]()
+     "gpl-data": lambda: gpl_data(args.smoke), "gpl-train": lambda: gpl_train(args.smoke),
+     "freeze-test": lambda: freeze_test(args.smoke), "final-test": lambda: final_test(args.smoke)}[args.command]()

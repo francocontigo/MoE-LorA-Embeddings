@@ -627,6 +627,8 @@ uv run python run.py label-quality                     # L1: notas dos professor
 uv run python run.py label-curve [--smoke]             # L3: duas torres supervisionadas com 1%, 10%, 100% dos rótulos (referência, Kaggle) -> runs/label_curve.json
 uv run python run.py gpl-data [--smoke]                # L2: perguntas sintéticas (doc2query) notadas pelos dois professores (Kaggle) -> runs/gpl_data.json
 uv run python run.py gpl-train [--smoke]               # L2: duas torres com MarginMSE nas perguntas sintéticas, + fusão com o gte (Kaggle) -> runs/gpl_train.json
+uv run python run.py freeze-test [--smoke]             # congela os braços do teste final (alpha e beta no dev inteiro, listas e notas do teste, Kaggle) -> runs/final_frozen.json
+uv run python run.py final-test [--smoke]              # lê os rótulos de teste uma vez só, depois do pré-registro com o sha256 do congelado (CPU) -> runs/final_test.json
 ```
 
 O `rerank-dev` usa o professor na consulta (permitido pelo D22). Regra fixada antes do resultado
