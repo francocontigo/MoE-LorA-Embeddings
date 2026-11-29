@@ -152,7 +152,7 @@ Referências de escala:
 | O índice congelado não é o teto | **Sustentada** como teto transdutivo | `runs/free_ceiling_*.json` |
 | O professor escolhe a configuração sem rótulo | **Parcial** (tau 0,53 a 0,67; custa 0,22 a 0,60 ponto) | `runs/lora_k1_*.json` |
 | O adaptador não perde efeito em documentos indexados depois | **Inconclusiva** | `runs/drift_*.json` |
-| A memória vale em outros encoders | **Não testada** (o nó A3 não rodou depois da regra D21) | — |
+| A memória vale em outros encoders | **Sustentada no e5-small-v2** (regra fixada antes): LOO denso +1,40 [1,07; 1,74], híbrido +0,21 [0,01; 0,40]; no híbrido o ganho encolhe ~85%, mas não zera. API fechada não testada | `runs/memory_encoder_e5.json` |
 | A memória transfere entre domínios | **Não**: memória dos outros datasets dá +0,01 no LOO denso | `runs/memory_diagnostics.json` |
 | Fundir as notas do professor com o híbrido melhora a busca (premissas do D22) | **Sustentada no teste**: +4,10 [3,30; 4,90], p 0,0001 (dev: +5,18 na `report`, +3,32 no LOO) | `runs/final_test.json`, `runs/rerank_dev.json` |
 

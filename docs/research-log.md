@@ -45,6 +45,7 @@ Conventions:
 | 5, 6 | Reassignment, growth | see plan | dropped | the plan |
 | B5 | Frozen final systems: alpha/beta on the whole dev, test candidates scored by both teachers (test qrels not read) | 0 missing teacher pairs, clean tree | done | `runs/final_frozen.json` (`3136d06`, run at `65d4fff`), section 5.19 |
 | 7 | Single pre-registered test run | H1: `fuse_gte` > `hybrid`, macro nDCG@10, p < 0.05 (`docs/preregistration.md`, binding at `1cafdd0`) | **passed**: +4.10 [3.30, 4.90], p 0.0001; 5 of 6 secondaries significant after Holm (memory not) | `runs/final_test.json` (`cf1947d`), section 5.19 |
+| A3 (e5) | The memory's dense-vs-hybrid result on a second encoder (`intfloat/e5-small-v2`) | `E5_RULE`: dense LOO CI above 0 and hybrid LOO gain below half of the dense one | **passed** (replicates): dense +1.40 [1.07, 1.74], hybrid +0.21 [0.01, 0.40] | `runs/memory_encoder_e5.json` (`7034523`, run at `36542b3`), section 5.20 |
 | ext. 3 | Output-vector adapter for closed API embeddings | none | done (Q-REACT-style low-rank / MLP map): 0.00 vs base | `runs/output_adapter.json`, section 5.13 |
 
 ---
@@ -81,8 +82,8 @@ Language: English first. Evaluation: BEIR nDCG@10 on NFCorpus, SciFact and FiQA-
 | C5 | A query adapter trained on a corpus snapshot still helps on documents indexed later, with no retraining. | **Inconclusive** (`runs/drift_gte.json`, section 5.6). |
 | C6 | The teacher can replace dev labels for model selection (label-free judge). | **Partial.** Kendall tau 0.56-0.67 with real dev nDCG over 96 grid points; choosing by the judge costs 0.22-0.60 of a 0.83 macro gain (`runs/lora_k1_gte.json`). |
 | C7 | The frozen document index is not what limits query-side adaptation; the student is. | **First half supported** by a command: free query vectors reach +5.52 macro on `report` (`runs/free_ceiling_ensemble.json`, section 5.10). Second half refined by 5.13: no student tried (LoRA, supervised LoRA, larger encoder, output map) turns the per-question corrections into a function of new questions. |
-| C8 | The query-side memory improves the deployed hybrid (dense + BM25). | **Not supported.** Dense LOO +0.94 [0.65, 1.23] but hybrid LOO +0.08 [−0.12, 0.27] at the deployed alpha (section 5.11), +0.04 [−0.37, 0.45] on `report` with alpha picked on `select` and −0.09 [−0.26, 0.08] on LOO at those alphas (section 5.12); 54 variants do not change this (section 5.14). |
-| C9 | The memory transfers to other encoders (closed API embeddings). | **Not tested** (node A3 not run after the D21 rule fired). |
+| C8 | The query-side memory improves the deployed hybrid (dense + BM25). | **Not supported.** Dense LOO +0.94 [0.65, 1.23] but hybrid LOO +0.08 [−0.12, 0.27] at the deployed alpha (section 5.11), +0.04 [−0.37, 0.45] on `report` with alpha picked on `select` and −0.09 [−0.26, 0.08] on LOO at those alphas (section 5.12); 54 variants do not change this (section 5.14). On e5-small-v2 the pattern repeats by a rule fixed before the run: dense LOO +1.40 [1.07, 1.74], hybrid +0.21 [0.01, 0.40] (section 5.20). |
+| C9 | The memory transfers to other encoders (closed API embeddings). | **Partly tested** (5.20): the dense gain repeats on e5-small-v2, an open encoder of another family (LOO +1.40 [1.07, 1.74]); no closed API was tried. |
 | C10 | A label-free output-space map (Q-REACT-style low-rank or MLP correction of the query vector) improves the dense retriever. | **Not supported**: 0.00 macro vs base, −0.70 vs the memory (p = 0.09) (`runs/output_adapter.json`, section 5.13). |
 
 ---
@@ -525,6 +526,20 @@ Found and fixed:
   NFCorpus delta in 5.2, and the LOO re-ranking wording in 5.16 and 5.17.
 - **Cost:** 6 agents (implementer and reviewer for the code; translator; writer and reviewer for
   the results document), about 1 h of local CPU for the reruns, 0 Kaggle hours, 0 paid calls.
+
+### D25. Two runs before publishing (2026-11-29, owner approved)
+- **Decision:** before the write-ups, use part of the Kaggle hours left in the cycle for (1) an
+  external validation of `fuse_gte` against `hybrid` on four BEIR test sets never used in the
+  project (SciDocs, ArguAna, TREC-COVID, Touché-2020), pre-registered in
+  `docs/preregistration-external.md` (`73aaa30`) with alpha 0.7 and beta 0.6 fixed as the medians
+  of the frozen picks, frozen on Kaggle and read once locally; and (2) the memory's
+  dense-vs-hybrid result on a second encoder family, `intfloat/e5-small-v2`, with the rule
+  `E5_RULE` fixed in the code (`36542b3`) before the run (section 5.20).
+- **Why:** the main test's three datasets were used for every choice, and the dense-vs-hybrid
+  claim rested on one encoder.
+- **Left out:** GPL on the whole FiQA corpus and extra seeds for B3 and L3; they are limitations in
+  the write-ups or work for the next quota.
+- **Cost:** 0 paid calls; Kaggle estimate 2-3 h of the 11.05 h left; the e5 run took 865 s locally.
 
 ---
 
@@ -1099,7 +1114,7 @@ Readings:
   +5.90); fusion never loses.
 - The memory adds nothing once the teacher is in the loop (fuse gte + memory +3.04 vs +3.32 LOO).
 - Cascade (teacher only on the least certain share f of the questions, label-free signals): with
-  the first-stage top-1/top-2 margin, `fuse_gte` reaches 43 / 64 / 82% of its full gain at f 0.2 /
+  the first-stage margin (top-1 minus top-10 score), `fuse_gte` reaches 43 / 64 / 82% of its full gain at f 0.2 /
   0.3 / 0.5 on `report` and 36 / 44 / 69% in LOO; 85% at f 0.7 in LOO. Entropy is similar. The
   memory's nearest-neighbour cosine is the weakest signal (58% at f 0.5, LOO).
 - Latency per question for gte on the top-50: 2.3–3.8 s on the GTX 1650 (from the dev labelling
@@ -1269,6 +1284,38 @@ exactly on SciFact and FiQA and within 0.05 on NFCorpus (top-50 edge).
 
 Cost: Kaggle 1.42 h (session 5,115 s), local CPU under 2 min, 0 paid calls, 2 agents (B5
 implementer and reviewer).
+
+### 5.20 The memory on a second encoder (`memory-encoder`, e5-small-v2)
+
+Rule `E5_RULE`, in the code at `36542b3` before the run: the result replicates if the dense LOO
+macro gain has its 95% CI above 0 and the hybrid LOO macro gain is below half of the dense one.
+The memory is fixed at k 50, λ 0.25, T 0.05 (no grid). Candidates and teacher targets are those of
+`prepare()` (ensemble over the bge-small hybrid top-50, all from the cache; 1 FiQA train pair
+missing); documents and questions are re-embedded by `intfloat/e5-small-v2` (`passage: ` /
+`query: ` prefixes). Hybrid alpha per dataset is the best whole-dev alpha of the base e5 hybrid:
+0.7 / 0.5 / 0.7. Base e5 dev macro: dense 47.00, hybrid 50.00. Each row is against the e5 base of
+the same arm.
+
+| Arm | Split | Δ macro (N / S / F) | 95% CI | p |
+|---|---|---|---|---|
+| Memory, dense | `report` | +2.49 (+0.58 / +4.56 / +2.32) | [0.68, 4.29] | 0.0012 |
+| Memory, dense | LOO | **+1.40** (+0.94 / +2.44 / +0.83) | [1.07, 1.74] | 0.0001 |
+| Memory, hybrid | `report` | +0.09 (+0.18 / −0.17 / +0.25) | [−0.38, 0.55] | 0.71 |
+| Memory, hybrid | LOO | +0.21 (+0.64 / +0.10 / −0.12) | [0.01, 0.40] | 0.04 |
+| bge-small, for reference (5.11) | LOO | dense +0.94, hybrid +0.08 | [0.65, 1.23] / [−0.12, 0.27] | |
+
+**Reading.**
+- `E5_RULE` passes: the memory gains in dense on a second encoder family, and the hybrid keeps
+  about 15% of that gain (+0.21 of +1.40; bge-small 9%).
+- Unlike bge-small, the hybrid LOO CI just clears 0, carried by NFCorpus (+0.64); SciFact and FiQA
+  are flat. "Shrinks by about 85%" is the accurate wording, not "vanishes". The `report` half
+  (descriptive, alpha saw it) gives +0.09, p 0.71.
+- Against the D21 thresholds (not this run's rule), the e5 hybrid LOO would meet them narrowly
+  (+0.21 ≥ +0.2, CI lower bound 0.01) and the `report` half would not.
+- λ 0 reproduces the base exactly (max difference 0.0).
+
+Cost: 865 s locally (GTX 1650 for encoding, CPU), peak VRAM 1.04 GB, RAM 4.78 GB; 0 Kaggle hours,
+0 paid calls. Result commit `7034523`.
 
 ---
 

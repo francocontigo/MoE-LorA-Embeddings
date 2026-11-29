@@ -47,6 +47,7 @@ Convenções:
 | 5, 6 | Reatribuição, crescimento | ver plano | saíram | o plano |
 | B5 | Sistemas finais congelados: alpha/beta no dev inteiro, candidatos do teste com notas dos dois professores (rótulos do teste não lidos) | 0 pares do professor faltando, árvore limpa | feito | `runs/final_frozen.json` (`3136d06`, rodado em `65d4fff`), seção 5.19 |
 | 7 | Rodada única pré-registrada no teste | H1: `fuse_gte` > `hybrid`, nDCG@10 macro, p < 0,05 (`docs/preregistration.md`, vinculante em `1cafdd0`) | **aprovado**: +4,10 [3,30; 4,90], p 0,0001; 5 de 6 secundárias significativas depois de Holm (a memória não) | `runs/final_test.json` (`cf1947d`), seção 5.19 |
+| A3 (e5) | O resultado denso-contra-híbrido da memória num segundo encoder (`intfloat/e5-small-v2`) | `E5_RULE`: IC do LOO denso acima de 0 e ganho LOO no híbrido abaixo da metade do denso | **aprovado** (se repete): denso +1,40 [1,07; 1,74], híbrido +0,21 [0,01; 0,40] | `runs/memory_encoder_e5.json` (`7034523`, rodado em `36542b3`), seção 5.20 |
 | ext. 3 | Adaptador do vetor de saída para embeddings de API fechada | nenhum | feito (mapa de posto baixo / MLP no estilo Q-REACT): 0,00 contra o base | `runs/output_adapter.json`, seção 5.13 |
 
 ---
@@ -83,8 +84,8 @@ Idioma: inglês primeiro. Avaliação: nDCG@10 do BEIR em NFCorpus, SciFact e Fi
 | C5 | Um adaptador de consulta treinado sobre um retrato do corpus continua ajudando em documentos indexados depois, sem retreino. | **Inconclusivo** (`runs/drift_gte.json`, seção 5.6). |
 | C6 | O professor pode substituir os rótulos do dev na escolha de modelo (juiz sem rótulo). | **Parcial.** Kendall tau 0,56-0,67 com o nDCG real do dev sobre 96 pontos da grade; escolher pelo juiz custa 0,22-0,60 de um ganho macro de 0,83 (`runs/lora_k1_gte.json`). |
 | C7 | O índice de documentos congelado não é o que limita a adaptação no lado da pergunta; o aluno é. | **Primeira metade apoiada** por um comando: vetores de consulta livres chegam a +5,52 macro na `report` (`runs/free_ceiling_ensemble.json`, seção 5.10). Segunda metade refinada pela 5.13: nenhum aluno testado (LoRA, LoRA supervisionado, encoder maior, mapa de saída) transforma as correções por pergunta numa função de perguntas novas. |
-| C8 | A memória no lado da pergunta melhora o híbrido implantado (denso + BM25). | **Sem apoio.** LOO denso +0,94 [0,65; 1,23], mas LOO híbrido +0,08 [−0,12; 0,27] no alpha implantado (seção 5.11), +0,04 [−0,37; 0,45] na `report` com alpha escolhido na `select` e −0,09 [−0,26; 0,08] no LOO com esses alphas (seção 5.12); 54 variantes não mudam isso (seção 5.14). |
-| C9 | A memória transfere para outros encoders (embeddings de API fechada). | **Não testado** (o nó A3 não rodou depois que a regra D21 disparou). |
+| C8 | A memória no lado da pergunta melhora o híbrido implantado (denso + BM25). | **Sem apoio.** LOO denso +0,94 [0,65; 1,23], mas LOO híbrido +0,08 [−0,12; 0,27] no alpha implantado (seção 5.11), +0,04 [−0,37; 0,45] na `report` com alpha escolhido na `select` e −0,09 [−0,26; 0,08] no LOO com esses alphas (seção 5.12); 54 variantes não mudam isso (seção 5.14). No e5-small-v2 o padrão se repete por uma regra fixada antes da rodada: LOO denso +1,40 [1,07; 1,74], híbrido +0,21 [0,01; 0,40] (seção 5.20). |
+| C9 | A memória transfere para outros encoders (embeddings de API fechada). | **Testado em parte** (5.20): o ganho denso se repete no e5-small-v2, um encoder aberto de outra família (LOO +1,40 [1,07; 1,74]); nenhuma API fechada foi testada. |
 | C10 | Um mapa no espaço de saída sem rótulo (correção de posto baixo ou MLP do vetor da pergunta, no estilo Q-REACT) melhora o recuperador denso. | **Sem apoio**: 0,00 macro contra o base, −0,70 contra a memória (p = 0,09) (`runs/output_adapter.json`, seção 5.13). |
 
 ---
@@ -555,6 +556,21 @@ Encontrado e corrigido:
 - **Custo:** 6 agentes (implementador e revisor do código; tradutor; redator e revisor do
   documento de resultados), cerca de 1 h de CPU local para as rodadas de conferência, 0 h de
   Kaggle, 0 chamadas pagas.
+
+### D25. Duas rodadas antes de publicar (2026-11-29, aprovado pelo dono)
+- **Decisão:** antes dos textos, usar parte das horas de Kaggle que sobram no ciclo para (1) uma
+  validação externa de `fuse_gte` contra `hybrid` em quatro test sets do BEIR nunca usados no
+  projeto (SciDocs, ArguAna, TREC-COVID, Touché-2020), pré-registrada em
+  `docs/preregistration-external.md` (`73aaa30`) com alpha 0,7 e beta 0,6 fixos como as medianas
+  das escolhas congeladas, congelada no Kaggle e lida uma vez localmente; e (2) o resultado
+  denso-contra-híbrido da memória numa segunda família de encoder, `intfloat/e5-small-v2`, com a
+  regra `E5_RULE` fixada no código (`36542b3`) antes da rodada (seção 5.20).
+- **Por quê:** os três datasets do teste principal entraram em todas as escolhas, e a afirmação
+  denso-contra-híbrido se apoiava num encoder só.
+- **Ficou de fora:** GPL no corpus inteiro do FiQA e sementes extras para B3 e L3; entram como
+  limitação nos textos ou ficam para a próxima cota.
+- **Custo:** 0 chamadas pagas; estimativa de 2 a 3 h de Kaggle das 11,05 h que sobram; a rodada do
+  e5 levou 865 s localmente.
 
 ---
 
@@ -1155,7 +1171,7 @@ Leituras:
 - A memória não acrescenta nada quando o professor está no circuito (fusão gte + memória +3,04
   contra +3,32 no LOO).
 - Cascata (professor só na fração f das perguntas menos certas, sinais sem rótulo): com a margem
-  top-1/top-2 do primeiro estágio, `fuse_gte` chega a 43 / 64 / 82% do ganho total com f 0,2 /
+  do primeiro estágio (nota do top-1 menos a do top-10), `fuse_gte` chega a 43 / 64 / 82% do ganho total com f 0,2 /
   0,3 / 0,5 na `report` e 36 / 44 / 69% no LOO; 85% com f 0,7 no LOO. A entropia dá algo parecido.
   O cosseno do vizinho mais próximo da memória é o sinal mais fraco (58% com f 0,5, LOO).
 - Latência por pergunta do gte nos 50 primeiros: 2,3–3,8 s na GTX 1650 (pela vazão da rotulagem do
@@ -1338,6 +1354,38 @@ exatamente no SciFact e no FiQA e a menos de 0,05 no NFCorpus (borda dos 50 prim
 
 Custo: Kaggle 1,42 h (sessão de 5.115 s), CPU local menos de 2 min, 0 chamadas pagas, 2 agentes
 (implementador e revisor da B5).
+
+### 5.20 A memória num segundo encoder (`memory-encoder`, e5-small-v2)
+
+Regra `E5_RULE`, no código em `36542b3` antes da rodada: o resultado se repete se o ganho macro do
+LOO denso tiver IC 95% acima de 0 e o ganho macro do LOO híbrido ficar abaixo da metade do denso.
+A memória fica fixa em k 50, λ 0,25, T 0,05 (sem grade). Candidatos e alvos do professor são os do
+`prepare()` (conjunto sobre o top-50 do híbrido bge-small, tudo do cache; 1 par de treino do FiQA
+faltando); documentos e perguntas são reembutidos pelo `intfloat/e5-small-v2` (prefixos
+`passage: ` / `query: `). O alpha do híbrido por dataset é o melhor alpha no dev inteiro do híbrido
+e5 base: 0,7 / 0,5 / 0,7. Média macro do e5 base no dev: denso 47,00, híbrido 50,00. Cada linha é
+contra o e5 base do mesmo braço.
+
+| Braço | Split | Δ média (N / S / F) | IC 95% | p |
+|---|---|---|---|---|
+| Memória, denso | `report` | +2,49 (+0,58 / +4,56 / +2,32) | [0,68; 4,29] | 0,0012 |
+| Memória, denso | LOO | **+1,40** (+0,94 / +2,44 / +0,83) | [1,07; 1,74] | 0,0001 |
+| Memória, híbrido | `report` | +0,09 (+0,18 / −0,17 / +0,25) | [−0,38; 0,55] | 0,71 |
+| Memória, híbrido | LOO | +0,21 (+0,64 / +0,10 / −0,12) | [0,01; 0,40] | 0,04 |
+| bge-small, para comparar (5.11) | LOO | denso +0,94, híbrido +0,08 | [0,65; 1,23] / [−0,12; 0,27] | |
+
+**Leitura.**
+- A `E5_RULE` passa: a memória ganha no denso numa segunda família de encoder, e o híbrido fica
+  com cerca de 15% desse ganho (+0,21 de +1,40; no bge-small, 9%).
+- Diferente do bge-small, o IC do LOO híbrido fica logo acima de 0, puxado pelo NFCorpus (+0,64);
+  SciFact e FiQA ficam parados. A forma certa de dizer é "encolhe cerca de 85%", não "some". A
+  metade `report` (descritiva, o alpha a viu) dá +0,09, p 0,71.
+- Pelos limiares da D21 (que não são a regra desta rodada), o LOO híbrido do e5 passaria raspando
+  (+0,21 ≥ +0,2, limite inferior do IC 0,01) e a metade `report` não.
+- λ 0 reproduz o base exatamente (diferença máxima 0,0).
+
+Custo: 865 s localmente (GTX 1650 para o encoding, CPU), pico de VRAM 1,04 GB, RAM 4,78 GB; 0 hora
+de Kaggle, 0 chamada paga. Commit do resultado `7034523`.
 
 ---
 

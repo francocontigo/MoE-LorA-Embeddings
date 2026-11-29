@@ -197,6 +197,15 @@ Regra D21, fixada antes do run: o enquadramento centrado na memória só fica se
 | Alpha oráculo por braço (teto) | o mesmo | `report` / LOO | +0,47 / +0,15 | [−0,63; 1,57] / [−0,05; 0,36] | sem mudança significativa nem com o oráculo | o mesmo |
 | Um alpha único = 0,9 (melhor de 11, escolhido olhando a `report`) | o mesmo | `report` / LOO | +1,44 / +0,77 | [0,34; 2,53] p 0,006 / [0,50; 1,04] | não é resultado: mede o base fora do próprio melhor alpha | o mesmo |
 
+### Memória num segundo encoder: e5-small-v2 (regra `E5_RULE`, fixada antes da rodada; log de pesquisa 5.20)
+
+| Ideia | Contra | Split | Δ média (N / S / F) | IC ou p | Veredito | Fonte |
+|---|---|---|---|---|---|---|
+| Memória, denso | denso e5 base | `report` | +2,49 (+0,58 / +4,56 / +2,32) | [0,68; 4,29], p 0,0012 | ganho | `runs/memory_encoder_e5.json` (`36542b3`, resultados `7034523`) |
+| Memória, denso | denso e5 base | LOO | **+1,40** (+0,94 / +2,44 / +0,83) | [1,07; 1,74], p 0,0001 | ganho | o mesmo |
+| Memória, híbrido | híbrido e5 base | `report` | +0,09 (+0,18 / −0,17 / +0,25) | [−0,38; 0,55], p 0,71 | sem mudança | o mesmo |
+| Memória, híbrido | híbrido e5 base | LOO | +0,21 (+0,64 / +0,10 / −0,12) | [0,01; 0,40], p 0,04 | pequeno; encolhe ~85% em relação ao denso; **`E5_RULE` aprovada** (se repete) | o mesmo |
+
 ### Variantes da memória (54 configurações; mesma regra do D21)
 
 | Ideia | Contra | Split | Δ média (N / S / F) | IC ou p | Veredito | Fonte |

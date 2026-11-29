@@ -195,6 +195,15 @@ and the LOO hybrid CI is above 0.
 | Oracle alpha per arm (upper bound) | same | `report` / LOO | +0.47 / +0.15 | [−0.63, 1.57] / [−0.05, 0.36] | no significant change even with the oracle | same |
 | One shared alpha = 0.9 (best of 11, chosen after seeing `report`) | same | `report` / LOO | +1.44 / +0.77 | [0.34, 2.53] p 0.006 / [0.50, 1.04] | not a result: measures the base away from its own best alpha | same |
 
+### Memory on a second encoder: e5-small-v2 (rule `E5_RULE`, fixed before the run; research log 5.20)
+
+| Idea | Against | Split | Δ macro (N / S / F) | CI or p | Verdict | Source |
+|---|---|---|---|---|---|---|
+| Memory, dense | base e5 dense | `report` | +2.49 (+0.58 / +4.56 / +2.32) | [0.68, 4.29], p 0.0012 | gain | `runs/memory_encoder_e5.json` (`36542b3`, results `7034523`) |
+| Memory, dense | base e5 dense | LOO | **+1.40** (+0.94 / +2.44 / +0.83) | [1.07, 1.74], p 0.0001 | gain | same |
+| Memory, hybrid | base e5 hybrid | `report` | +0.09 (+0.18 / −0.17 / +0.25) | [−0.38, 0.55], p 0.71 | no change | same |
+| Memory, hybrid | base e5 hybrid | LOO | +0.21 (+0.64 / +0.10 / −0.12) | [0.01, 0.40], p 0.04 | small; shrinks ~85% from dense; **`E5_RULE` passed** (replicates) | same |
+
 ### Memory variants (54 configurations; same rule as D21)
 
 | Idea | Against | Split | Δ macro (N / S / F) | CI or p | Verdict | Source |
@@ -243,7 +252,7 @@ picked per dataset on `select`.
 | Fuse gte over the memory first stage | hybrid | +4.12 (+2.83 / +3.72 / +5.81), 0.0001 | +3.04 [2.70, 3.39] | gain; memory adds nothing over fuse gte | same |
 | Fuse granite over the memory first stage | hybrid | +3.12, 0.0001 | +1.88 [1.48, 2.27] | gain | same |
 | Fuse the ensemble over the memory first stage | hybrid | +5.42 (+2.48 / +8.15 / +5.64), 0.0001 | +3.16 [2.71, 3.61] | gain | same |
-| Cascade: fuse gte only on the share f of questions with the smallest first-stage top-1/top-2 margin | fuse gte on all questions | share of the full gain: 43 / 64 / 82% at f 0.2 / 0.3 / 0.5 | 36 / 44 / 69 / 85% at f 0.2 / 0.3 / 0.5 / 0.7 | keeps most of the gain at a fraction of the teacher calls | same, `cascade` |
+| Cascade: fuse gte only on the share f of questions with the smallest first-stage margin (top-1 minus top-10 score) | fuse gte on all questions | share of the full gain: 43 / 64 / 82% at f 0.2 / 0.3 / 0.5 | 36 / 44 / 69 / 85% at f 0.2 / 0.3 / 0.5 / 0.7 | keeps most of the gain at a fraction of the teacher calls | same, `cascade` |
 
 ### Block L: labels and synthetic questions
 

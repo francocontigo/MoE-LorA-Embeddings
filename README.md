@@ -104,6 +104,7 @@ baseline sem treino.
 | Experts de memória por cluster contra uma memória única | +0,04, p 0,705: uma memória basta | `runs/memory_moe_ensemble.json` |
 | Query memory no dense | +0,94 no LOO [0,65; 1,23] | `runs/memory_lab_ensemble.json` |
 | Query memory no hybrid | +0,08 no LOO [-0,12; 0,27]; no test +0,25, p 0,36. O BM25 já cobre o que ela corrige | `runs/memory_lab_ensemble.json`, `runs/final_test.json` |
+| Query memory no `e5-small-v2` (2º encoder, regra fixada antes) | dense +1,40 [1,07; 1,74], hybrid +0,21 [0,01; 0,40] no LOO: o padrão se repete; o ganho no hybrid encolhe ~85%, não zera | `runs/memory_encoder_e5.json` |
 | 54 variantes da memória | melhor no hybrid +0,01 | `runs/memory_variants.json` |
 | Rocchio, CSLS | +0,19 / −0,22, sem significância | `runs/query_baselines.json` |
 | Query LoRA supervisionado (labels de treino) | −0,28, p 0,73 | `runs/lora_supervised.json` |
