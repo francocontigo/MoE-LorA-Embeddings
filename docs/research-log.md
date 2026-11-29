@@ -42,7 +42,9 @@ Conventions:
 | L1 | Pseudo-label quality of the teachers vs train qrels | none (descriptive) | done: ensemble 54.5 vs first stage 52.0 train nDCG@10, oracle 75.6 | `runs/label_quality.json` (`2b1c279`), section 5.17 |
 | L3 | Label-efficiency curve: supervised both towers with 1%, 10%, 100% of the train qrels (reference, breaks the label-free premise) | none (reference curve) | done: no fraction beats the untrained base on `report`; 100% gives dense −0.76, hybrid +1.14 (p 0.15), hybrid + fuse_gte −0.25 | `runs/label_curve.json` (`5602e9d`), section 5.18 |
 | L2 | GPL: synthetic questions labelled by both teachers, both towers with MarginMSE | fixed before results (5.18): GPL + fuse_gte vs base + fuse_gte, report ≥ +0.5, p < 0.05 | **failed**: GPL + fuse_gte −0.86 (p 0.052), GPL hybrid −0.81, dense −0.98; candidate stays base + fuse_gte | `runs/gpl_data.json` (`5602e9d`), `runs/gpl_train.json` (`ca21c9a`), section 5.18 |
-| 5-7 | Reassignment, growth, final test | see plan | 5 and 6 dropped; final test after pre-registration | the plan |
+| 5, 6 | Reassignment, growth | see plan | dropped | the plan |
+| B5 | Frozen final systems: alpha/beta on the whole dev, test candidates scored by both teachers (test qrels not read) | 0 missing teacher pairs, clean tree | done | `runs/final_frozen.json` (`3136d06`, run at `65d4fff`), section 5.19 |
+| 7 | Single pre-registered test run | H1: `fuse_gte` > `hybrid`, macro nDCG@10, p < 0.05 (`docs/preregistration.md`, binding at `1cafdd0`) | **passed**: +4.10 [3.30, 4.90], p 0.0001; 5 of 6 secondaries significant after Holm (memory not) | `runs/final_test.json` (`cf1947d`), section 5.19 |
 | ext. 3 | Output-vector adapter for closed API embeddings | none | done (Q-REACT-style low-rank / MLP map): 0.00 vs base | `runs/output_adapter.json`, section 5.13 |
 
 ---
@@ -487,6 +489,19 @@ Found and fixed:
   labels are used only for references and curves. Plan in 10.0. Kaggle budget for the new blocks:
   up to ~14 h of the 18.81 h left (`kaggle quota` on 2026-11-28: 11.19 h used of 30, renews
   2026-12-05 00:00 UTC).
+
+### D23. Final test design (2026-11-29, owner approved)
+- **Decision:** the primary metric is the hybrid (N1). B5 runs: teacher scores on the test
+  candidates, used only for evaluation, through `run.py freeze-test` (separate function; test qrels
+  values dropped right after `check_leakage`). Primary comparison `fuse_gte` vs `hybrid`; six
+  secondaries with Holm. alpha and beta are re-picked on the whole dev (same grids, first wins
+  ties). `docs/preregistration.md` holds the systems, the hypothesis, power and the sha256 of
+  `runs/final_frozen.json`; `run.py final-test` refuses to run without that line, on a dirty tree,
+  or twice.
+- **Why:** `fuse_gte` was the only arm to pass a rule fixed before its run (5.16); block L (5.18)
+  left it as the candidate. The hybrid is the deployed system and the step-1 line.
+- **Order kept:** freeze-test committed (`3136d06`), preregistration made binding (`1cafdd0`),
+  then the single read of the test qrels (`cf1947d`).
 
 ---
 
@@ -1185,6 +1200,51 @@ documents generated questions (a cut, `settings.cuts`), and helps NFCorpus dense
 reading is that the 33M encoder gains nothing reliable from any training signal tried here, label-free
 or labelled; the gain available is the teacher at query time.
 
+### 5.19 Final test (single pre-registered run, 2026-11-29)
+
+**Freeze (B5).** `run.py freeze-test` on Kaggle (T4, commit `65d4fff`, clean tree, 83.5 min, peak
+VRAM 1.39 GB, RAM 3.63 GB) fixed every arm from train and dev and wrote the top-50 ranked list of
+every arm for every test question to `runs/final_frozen.json` (commit `3136d06`, sha256
+`43d6596442fd96b6cea9f5c2190be91889d82e47c40a7b32776c3f151bcc2b0d`). Test candidates: 18,399 / 17,122 / 34,895 pairs, all scored by both teachers
+(0 missing). Frozen alpha (hybrid) 0.5 / 0.7 / 0.8, equal to phase 1; beta (`fuse_gte`) 0.6 / 0.6 /
+0.8. alpha and beta re-picked on the whole dev differ from the 5.16 `select` picks in some cells
+(`checks`): the in-sample dev nDCG@10 moves by at most 0.25 for `fuse_gte` and by 1.2-1.3 on SciFact
+for `hybrid_memory` and `fuse_ensemble`. Sanity checks: beta 0 reproduces the first stage exactly;
+the top-50 lists reproduce the alpha sweep within 0.08 (NFCorpus) and exactly elsewhere.
+
+**Test.** `run.py final-test` on CPU at `1cafdd0` (preregistration binding), clean tree, one read
+of the test qrels; `runs/final_test.json` (commit `cf1947d`). nDCG@10 on the BEIR test splits:
+
+| Arm | NFCorpus | SciFact | FiQA | Macro | Δ macro vs hybrid [95% CI] | p (Holm) |
+|---|---|---|---|---|---|---|
+| `hybrid` (reference) | 36.51 | 72.92 | 41.50 | 50.31 | | |
+| **`fuse_gte` (primary)** | **37.77** | **77.85** | **47.61** | **54.41** | **+4.10 [3.30, 4.90]** | **0.0001** |
+| `fuse_ensemble` | 37.70 | 78.36 | 47.39 | 54.48 | +4.17 [3.27, 5.08] | 0.0006 |
+| `fuse_gte_memory` | 38.17 | 76.09 | 47.79 | 54.01 | +3.71 [2.96, 4.45] | 0.0006 |
+| `rerank_ensemble` | 37.08 | 78.18 | 46.37 | 53.88 | +3.57 [2.53, 4.60] | 0.0006 |
+| `rerank_gte` | 36.00 | 76.78 | 47.05 | 53.28 | +2.97 [1.80, 4.14] | 0.0006 |
+| `cascade_margin_fuse_gte_0.5` | 36.78 | 77.32 | 45.52 | 53.21 | +2.90 [2.19, 3.61] | 0.0006 |
+| `hybrid_memory` | 36.80 | 73.26 | 41.61 | 50.56 | +0.25 [−0.28, 0.78] | 0.36 |
+
+Primary per dataset: NFCorpus +1.26 [0.49, 2.03] (p 0.0009), SciFact +4.93 [3.17, 6.69], FiQA
++6.11 [4.67, 7.55] (both p 0.0001). The reference `hybrid` reproduces phase 1 (`runs/baselines.json`)
+exactly on SciFact and FiQA and within 0.05 on NFCorpus (top-50 edge).
+
+**Reading.**
+- H1 holds: score fusion of the base hybrid and gte over the top-50 gains +4.10 macro, between
+  the LOO estimate (+3.32) and the in-sample `report` one (+5.18), and positive on every dataset.
+- Fusion beats pure re-ranking with the same teacher (+4.10 vs +2.97), most of all on NFCorpus,
+  where gte alone is below the hybrid (−0.51). The second teacher adds almost nothing on top of
+  fusion (+4.17 vs +4.10); `fuse_gte` needs one cross-encoder, half the cost.
+- The cascade that fuses only the 50% least certain questions keeps 71% of the gain (+2.90 of
+  +4.10) at half the teacher calls.
+- The query memory, the label-free first stage of path E, stays non-significant on test (+0.25,
+  p 0.36), as on dev; with fusion on top it is below `fuse_gte` (+3.71 vs +4.10).
+- The secondaries are descriptive (preregistration); none changes the primary conclusion.
+
+Cost: Kaggle 1.42 h (session 5,115 s), local CPU under 2 min, 0 paid calls, 2 agents (B5
+implementer and reviewer).
+
 ---
 
 ## 6. Diagnostics (dev only, scratch scripts, not yet reproducible commands)
@@ -1657,11 +1717,16 @@ the current plan is 10.0.
      against the label-free method.
 3. **Kaggle, also:** teacher scores for the test candidates and the top-100 on dev and test
    (~3.5 h); both towers with a better recipe and 3 seeds (~2-3 h).
-4. **Then:** `docs/preregistration.md` (systems, one primary comparison, metric, power, frozen
-   hyper-parameters) and the single test run. Possible external validation on a 4th BEIR dataset.
+4. **Done (5.19):** `docs/preregistration.md` and the single test run: `fuse_gte` +4.10 macro
+   over the hybrid, p 0.0001. Possible external validation on a 4th BEIR dataset (not run; the
+   test of the three datasets is spent).
 
-Open owner decisions: primary metric of the test (dense or hybrid, N1); positioning against
-TTT-Embed and Q-REACT (N7); deadline; whether a 4th dataset is used.
+Open owner decisions: positioning against TTT-Embed and Q-REACT (N7); deadline; whether a 4th
+dataset is used. N1 was decided (hybrid, D23).
+
+**Cost ledger update (2026-11-29, after the final test):** paid calls 0. Kaggle T4 18.95 h used of
+30 (`kaggle quota`), 11.05 h left; of the ~14 h approved for D22, block L used 6.34 h and B5 1.42 h
+(7.76 h). Agents for D22 blocks: block L 4, B5 2.
 
 **Cost ledger to 2026-11-29:** paid calls 0. Kaggle T4 11.19 h used of 30 (`kaggle quota`), 18.81 h
 left, up to ~14 h planned for the blocks above. Local CPU about 9 h in total (the `seconds.total`

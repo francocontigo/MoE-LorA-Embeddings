@@ -11,7 +11,9 @@ Nas premissas originais (encoder de 33M, índice de documentos congelado, treino
 nenhum aprendiz bate o modelo base na metade `report` do dev, nem com rótulos, nem num encoder de
 110M, nem treinando as duas torres, nem no espaço de saída; a memória de perguntas passadas ganha no
 denso e some no híbrido. Por isso o dono soltou as premissas (D22, 29/11): o artigo passa a ser
-"primeiro estágio + professor + rotulagem sem rótulo humano".
+"primeiro estágio + professor + rotulagem sem rótulo humano". No teste pré-registrado, rodado uma
+vez em 29/11, fundir as notas do gte com o híbrido ganhou +4,10 de nDCG@10 na média dos três
+datasets (IC 95% [3,30; 4,90], p 0,0001), com ganho em todos (`runs/final_test.json`).
 
 ## O que foi feito
 
@@ -37,7 +39,9 @@ denso e some no híbrido. Por isso o dono soltou as premissas (D22, 29/11): o ar
 | L3 | Curva de rótulos: duas torres supervisionadas com 1%, 10% e 100% dos rótulos de treino (referência; quebra a premissa sem rótulo) | nenhuma fração bate o base sem treino na `report`. Com 100%: denso −0,76, híbrido +1,14 (p 0,15), híbrido + fusão com o gte −0,25. Com 1%, o denso perde 3,80 | `runs/label_curve.json`, log 5.18 |
 | L2 | GPL: perguntas sintéticas notadas pelos dois professores, duas torres com MarginMSE | reprovado pela regra fixada antes do resultado (GPL + fusão contra base + fusão, ≥ +0,5 e p < 0,05 na `report`): GPL + fusão −0,86 (p 0,052), híbrido −0,81, denso −0,98. Perde mais no FiQA. O candidato ao teste continua sendo o híbrido base + fusão com o gte | `runs/gpl_data.json`, `runs/gpl_train.json`, log 5.18 |
 | D22 | Professor na consulta: reordenar, fundir notas, cascata | **regra aprovada**: fusão com o gte +5,18 na `report` (p = 0,0001), +3,32 no LOO; candidato ao teste | `runs/rerank_dev.json`, log 5.16 |
-| 5 a 7 | Reatribuição, crescimento, teste final | 5 e 6 saíram; o teste vem depois do pré-registro | plano |
+| 5, 6 | Reatribuição, crescimento | saíram | plano |
+| B5 | Congelamento dos sistemas do teste: alpha e beta no dev inteiro, notas dos dois professores nos candidatos do teste (rótulos do teste não lidos) | 0 pares faltando; alpha do híbrido igual ao da fase 1 | `runs/final_frozen.json`, log 5.19 |
+| 7 | Teste único pré-registrado (`docs/preregistration.md`, com o sha256 do congelado) | **H1 aprovada**: fusão com o gte contra o híbrido +4,10 [3,30; 4,90], p 0,0001; NFCorpus +1,26, SciFact +4,93, FiQA +6,11. 5 de 6 secundárias significativas depois de Holm; a memória não (+0,25, p 0,36) | `runs/final_test.json`, log 5.19 |
 
 ## Resultados principais
 
@@ -150,11 +154,12 @@ Referências de escala:
 | O adaptador não perde efeito em documentos indexados depois | **Inconclusiva** | `runs/drift_*.json` |
 | A memória vale em outros encoders | **Não testada** (o nó A3 não rodou depois da regra D21) | — |
 | A memória transfere entre domínios | **Não**: memória dos outros datasets dá +0,01 no LOO denso | `runs/memory_diagnostics.json` |
-| Fundir as notas do professor com o híbrido melhora a busca (premissas do D22) | **Sustentada no dev**: +5,18 na `report`, +3,32 no LOO; falta o teste | `runs/rerank_dev.json` |
+| Fundir as notas do professor com o híbrido melhora a busca (premissas do D22) | **Sustentada no teste**: +4,10 [3,30; 4,90], p 0,0001 (dev: +5,18 na `report`, +3,32 no LOO) | `runs/final_test.json`, `runs/rerank_dev.json` |
 
 ## Ressalvas que valem para tudo
 
-- Tudo é no dev. O teste roda uma vez só, depois do pré-registro.
+- Tudo é no dev, menos a linha 7 da tabela "O que foi feito". O teste já foi gasto (uma rodada, 29/11); os
+  números do híbrido no teste já eram conhecidos desde a fase 1, e nada foi escolhido a partir deles.
 - A metade `report` do SciFact tem 50 perguntas; quase nada se distingue nela.
 - Parte das escolhas veio de diagnósticos no dev inteiro (grade da memória, ajustes dos vetores
   livres, escolhas da fase 3), o que favorece um pouco esses sistemas na metade `report`.
@@ -174,7 +179,7 @@ runs (D21) descartaram os caminhos centrados na memória.
 | Caminho | O que é | Estado |
 |---|---|---|
 | E. Estudo empírico (premissas antigas) | Nenhum aprendiz no lado da consulta bate o base na `report`; os controles (supervisionado, 110M, duas torres, mapa de saída) mostram que o negativo não é da fonte do rótulo nem da escala; a memória ganha no denso e o BM25 já cobre esse ganho. O negativo vale para estas receitas; os controles dizem até onde ele vai além delas | resultados prontos no dev; falta o teste |
-| Depois do D22: primeiro estágio + professor + rotulagem sem rótulo humano | O professor entra na consulta (reordenar, cascata), os documentos podem ser reindexados, e o método continua sem rótulo humano: o professor rotula perguntas do log e perguntas sintéticas. Rótulos de treino entram só como referência e na curva de eficiência | plano abaixo |
+| Depois do D22: primeiro estágio + professor + rotulagem sem rótulo humano | O professor entra na consulta (reordenar, cascata), os documentos podem ser reindexados, e o método continua sem rótulo humano: o professor rotula perguntas do log e perguntas sintéticas. Rótulos de treino entram só como referência e na curva de eficiência | teste feito: fusão com o gte +4,10; nenhum treino (L2, L3) ajudou |
 
 A memória não treina o encoder, mas cada pergunta nova do log custa as notas de dois juízes em 50
 pares (cerca de 2,8 s de T4 ou 4,6 a 7,5 s de GTX 1650, pelas vazões de `runs/label_train_*.json`
@@ -199,14 +204,14 @@ regra do híbrido não cobre.
      contra o método sem rótulo.
 3. No Kaggle também: notas do professor nos candidatos do teste e no top-100 do dev e do teste
    (~3,5 h); as duas torres com uma receita melhor e 3 sementes (~2 a 3 h).
-4. Depois: pré-registro (`docs/preregistration.md`) e a rodada única do teste; talvez uma
-   validação externa num 4º dataset do BEIR.
+4. Feito (log 5.19): pré-registro (`docs/preregistration.md`) e a rodada única do teste. Falta
+   decidir a validação externa num 4º dataset do BEIR.
 
 ## Orçamento de computação
 
 | Recurso | Usado | Restante | Observação |
 |---|---|---|---|
-| GPU do Kaggle (T4) | 11,19 h | 18,81 h de 30 h | renova em 05/12/2026 00:00 UTC (04/12, 21h em Brasília); conferido com `kaggle quota`; até ~14 h reservadas para os blocos do D22 |
+| GPU do Kaggle (T4) | 18,95 h | 11,05 h de 30 h | renova em 05/12/2026 00:00 UTC (04/12, 21h em Brasília); conferido com `kaggle quota` em 29/11 depois do teste; dos ~14 h liberados para o D22, o bloco L usou 6,34 h e o B5 1,42 h |
 | CPU local (i7-11800H) | cerca de 9 h | — | os `seconds.total` gravados nos runs de CPU somam 3,78 h; o resto são rodadas refeitas e seções anteriores que o arquivo não guarda mais |
 | GPU local (GTX 1650) | — | até 1 GB de VRAM liberado pelo dono (D21) | |
 | Chamadas pagas (APIs, modelos) | 0 | — | tudo roda com modelos abertos |
@@ -217,12 +222,13 @@ gte 0,76 h e com o conjunto 0,73 h; fase 3 com o conjunto 0,57 h e com o gte 0,5
 teste de ambiente 0,03 h; duas torres 1,68 h (`runs/both_towers.json`); LoRA no bge-base 0,69 h
 (`runs/lora_k1_base.json`, terceira tentativa: as anteriores pararam no limite de VRAM e foram
 corrigidas com codificação em lote 8, commit `5cb0c77`, e gradient checkpointing). O que falta para
-fechar os 11,19 h são tentativas interrompidas, sem arquivo em `runs/`.
+fechar os 11,19 h são tentativas interrompidas, sem arquivo em `runs/`. Depois do D22: bloco L
+6,34 h (três rodadas de 2,01, 2,12 e 2,21 h; `runs/label_curve.json`, `runs/gpl_*.json`) e o
+congelamento do teste 1,42 h (`runs/final_frozen.json`), total 18,95 h.
 
 ## Decisões em aberto
 
-1. **Métrica primária do teste (N1):** denso ou híbrido. O híbrido é o sistema implantado; depois do
-   D22, a comparação primária pode passar a ser o primeiro estágio com o professor.
+1. ~~Métrica primária do teste (N1)~~: decidida, híbrido (D23); teste feito.
 2. **Posicionamento (N7):** TTT-Embed e Q-REACT (2026) já destilam o reordenador num resíduo de
    consulta sem rótulo sobre índice congelado. O artigo é comparativo, não de mecanismo novo; os dois
    PDFs precisam ser relidos antes de escrever.

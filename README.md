@@ -10,7 +10,9 @@ então criar ou trocar um expert não exige reindexar o corpus.
 Estado em 29/11/2026: esse desenho não se sustentou no dev. Nenhum aprendiz no lado da consulta bate
 o modelo base na metade `report` do dev, e a memória de perguntas passadas ganha no denso e some no
 híbrido (seção "Depois da fase 4"). O dono soltou as premissas (decisão D22) e o projeto segue com
-o professor na consulta e rotulagem sem rótulo humano. Resumo e decisões em aberto:
+o professor na consulta e rotulagem sem rótulo humano. No teste pré-registrado (rodado uma vez),
+fundir as notas do reordenador gte com o híbrido ganhou +4,10 de nDCG@10 na média dos três datasets
+(p 0,0001; seção "Teste final"). Resumo e decisões em aberto:
 `docs/estado-e-decisao.md`; registro completo em inglês: `docs/research-log.md`.
 
 ## Limites de hardware
@@ -637,6 +639,32 @@ híbrido por +0,5 ou mais na média da `report`, com p < 0,05, e com o IC do LOO
 com o gte passou nas três condições. Cascata sem rótulo (professor só na metade das perguntas com
 menor margem no primeiro estágio): 82% do ganho na `report`, 69% no LOO. Detalhes e ressalvas no
 `docs/research-log.md`, seções 5.15 e 5.16. O `memory-moe` da fase 4 está na seção anterior.
+
+## Teste final
+
+Pré-registro em `docs/preregistration.md` (comparação primária, seis secundárias com correção de
+Holm, poder, sha256 do arquivo congelado). O `freeze-test` (Kaggle, commit `65d4fff`) escolheu alpha
+e beta no dev inteiro e notou com os dois professores todos os pares candidatos do teste, sem ler os
+rótulos do teste (`runs/final_frozen.json`). O `final-test` leu os rótulos do teste uma vez, em CPU
+(`runs/final_test.json`). nDCG@10 no teste do BEIR:
+
+| Braço | NFCorpus | SciFact | FiQA | Média | Diferença para o híbrido [IC 95%] | p (Holm) |
+|---|---|---|---|---|---|---|
+| híbrido (referência) | 36,51 | 72,92 | 41,50 | 50,31 | | |
+| **fusão com o gte (primária)** | **37,77** | **77,85** | **47,61** | **54,41** | **+4,10 [3,30; 4,90]** | **0,0001** |
+| fusão com o conjunto gte + granite | 37,70 | 78,36 | 47,39 | 54,48 | +4,17 [3,27; 5,08] | 0,0006 |
+| memória + fusão com o gte | 38,17 | 76,09 | 47,79 | 54,01 | +3,71 [2,96; 4,45] | 0,0006 |
+| reordenar com o conjunto | 37,08 | 78,18 | 46,37 | 53,88 | +3,57 [2,53; 4,60] | 0,0006 |
+| reordenar com o gte | 36,00 | 76,78 | 47,05 | 53,28 | +2,97 [1,80; 4,14] | 0,0006 |
+| cascata: fusão só na metade menos segura | 36,78 | 77,32 | 45,52 | 53,21 | +2,90 [2,19; 3,61] | 0,0006 |
+| memória de perguntas no híbrido | 36,80 | 73,26 | 41,61 | 50,56 | +0,25 [-0,28; 0,78] | 0,36 |
+
+- A hipótese primária se confirma e o ganho aparece nos três datasets (NFCorpus +1,26, SciFact
+  +4,93, FiQA +6,11). Fica entre a estimativa do LOO (+3,32) e a da `report` (+5,18).
+- Fundir é melhor que só reordenar com o mesmo professor; o segundo professor quase não acrescenta.
+- A cascata guarda 71% do ganho chamando o professor em metade das perguntas.
+- A memória continua sem efeito significativo no híbrido.
+- O híbrido reproduz os números da fase 1 (diferença de 0,05 no NFCorpus, borda do top-50).
 
 ## Rodando no Kaggle
 
