@@ -2125,7 +2125,7 @@ def lora_k1_base(smoke=False):
     out = _control_out(False, {"premise_note": "label-free, as phase 3; changes the encoder: bge-base instead of bge-small",
         "encoder": f"{BGE_BASE} at {BGE_BASE_REVISION}, its own document embeddings (index.doc_embeddings, cached)",
         "teacher": "ensemble z-scores over the bge-small hybrid top-50 (the existing cache, no new pair scored)",
-        "training": f"experts.train, LoRA {LORA}, batch {BATCH}, tau and n_neg of the phase 3 ensemble pick {k1}"})
+        "training": f"experts.train, LoRA {LORA}, gradient checkpointing, batch {BATCH}, tau and n_neg of the phase 3 ensemble pick {k1}"})
     out.update(smoke=smoke, grid_space=grid, epochs_max=epochs, seeds=seeds, batch=BATCH)
     sets, halves = {}, {}
     for name in DATASETS:
@@ -2150,7 +2150,13 @@ def lora_k1_base(smoke=False):
     peak_memory()
     out["seconds"]["prepare"] = time.time() - t0
 
-    make = lambda seed: student(seed, model=BGE_BASE, revision=BGE_BASE_REVISION)
+    def make(seed):
+        m = student(seed, model=BGE_BASE, revision=BGE_BASE_REVISION)
+        # same math (dropout RNG replayed), activations recomputed in backward: bge-base at batch 32 ran out of the
+        # 1.75 GB cap in training (kernel moe-lora-b1-base v2)
+        m[0].auto_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        return m
+
     evalpq = lambda m: dev_eval(m, sets, hybrid=False)["per_query"]
     base = evalpq(make(0))  # untrained adapter: bge-base itself
     avg = _grid_seeds(out, path, grid, epochs, make, lambda m, cfg, ep: train(m, sets, epochs=ep, **cfg), evalpq, halves, base, seeds)
