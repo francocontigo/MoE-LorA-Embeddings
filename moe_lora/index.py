@@ -74,7 +74,8 @@ def doc_embeddings(model_name, revision, cache_name, docs, cache=True):
         return d
     model = SentenceTransformer(model_name, revision=revision, device=DEVICE)
     model.max_seq_length = MAX_LENGTH
-    d = model.encode(docs, batch_size=DENSE_BATCH, normalize_embeddings=True, convert_to_numpy=True)
+    # ponytail: batch 8, bge-base at 512 tokens and batch 32 ran out of the 1.75 GB cap on the T4 (kernel moe-lora-b1-base v1)
+    d = model.encode(docs, batch_size=8, normalize_embeddings=True, convert_to_numpy=True)
     del model
     torch.cuda.empty_cache()
     if cache:
