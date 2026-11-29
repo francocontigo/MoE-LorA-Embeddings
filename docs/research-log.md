@@ -1163,7 +1163,7 @@ below 100%.
 
 **L2 training** (`runs/gpl_train.json`, run at `2b1c279`, clean; committed in `ca21c9a`; 2.21 h T4
 session). bge-small both towers, MarginMSE on the ensemble margins of the 37,951 GPL questions (no
-pair dropped; gte–granite margin Pearson 0.80), grid lr {1e-5, …} × half epochs at seed 0, then
+pair dropped; gte–granite margin Pearson 0.80), grid lr {1e-5, 2e-5} × {0.5, 1} epoch at seed 0, then
 seeds 1 and 2 at the pick (lr 1e-5, 1 epoch). The dev pairs of the GPL top-50 missing from the cache
 (11,855) were scored by gte in the run and merged into the cache. Seed mean, `select`→`report`, macro
 nDCG@10 delta (paired sign-flip p):
